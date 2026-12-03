@@ -1,0 +1,28 @@
+
+=== KISS-ICP: tiempos internos (std::chrono, pared, ms) ===
+region                 llamadas        total        media        max  % frame
+preprocess                  300       739.62        2.465       5.46     1.4%
+voxelize                    300      3214.71       10.716      18.42     6.2%
+adaptive_threshold          300         0.09        0.000       0.00     0.0%
+icp                         300     46156.11      153.854     466.64    88.4%
+update_threshold            300         2.36        0.008       0.14     0.0%
+update_local_map            300      1856.48        6.188      13.45     3.6%
+register_frame              300     52196.21      173.987     487.58   100.0%
+gpu_flatten_map             299      1074.31        3.593       4.21     2.1%
+gpu_set_map                 299      1694.94        5.669       7.53     3.2%
+gpu_flatten_source          299         4.08        0.014       0.08     0.0%
+gpu_set_source              299        29.05        0.097       0.27     0.1%
+gpu_run_device             9263      1322.27        0.143       4.72     2.5%
+gpu_normal_eq              9263     39713.21        4.287      19.26    76.1%
+gpu_unpack_system          9263         6.65        0.001       0.25     0.0%
+solve_6x6                  9263       105.53        0.011       0.37     0.2%
+gpu_transform              9263      1712.80        0.185       1.45     3.3%
+
+contador                eventos           suma        media        max
+points_cropped              300       16516269     55054.23      57465
+points_source_icp           300         391879      1306.26       2096
+points_map_update           300        2065136      6883.79      11845
+gpu_loop_iterations        9263           9263         1.00          1
+icp_iterations             9263           9263         1.00          1
+correspondences            9263       11864440      1280.84       2096
+

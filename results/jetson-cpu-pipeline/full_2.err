@@ -1,0 +1,22 @@
+
+=== KISS-ICP: tiempos internos (std::chrono, pared, ms) ===
+region                 llamadas        total        media        max  % frame
+preprocess                  300      1072.24        3.574      10.98     0.8%
+voxelize                    300      3741.45       12.471      22.93     2.6%
+adaptive_threshold          300         0.09        0.000       0.00     0.0%
+icp                         300    136735.97      455.787    1074.55    96.0%
+update_threshold            300         1.02        0.003       0.10     0.0%
+update_local_map            300       726.06        2.420       7.11     0.5%
+register_frame              300    142425.40      474.751    1095.92   100.0%
+data_association           9263    132185.75       14.270      41.43    92.8%
+build_linear_system        9263      3889.77        0.420       9.82     2.7%
+solve_6x6                  9263        58.39        0.006       0.07     0.0%
+transform_points           9263       485.84        0.052       1.68     0.3%
+
+contador                eventos           suma        media        max
+points_cropped              300       16516269     55054.23      57465
+points_source_icp           300         391879      1306.26       2096
+points_map_update           300        2065136      6883.79      11845
+icp_iterations             9263           9263         1.00          1
+correspondences            9263       11864440      1280.84       2096
+

@@ -1,0 +1,61 @@
+Scans encontrados : 300  (se procesan 300)
+Voxel TSDF / ICP  : 0.1 m / 1 m
+Rango             : [1, 60] m
+Filtro            : NEON
+Compilador        : 12.4.0
+Optimizaciones    : NATIVE=0 LTO=0 SOA_ALIGNED=0
+Pipeline          : full
+
+  [   0]   65536 ->   57269 pts     374.1 ms       82 MiB
+  [  10]   65536 ->   57244 pts     500.0 ms      118 MiB
+  [  20]   65536 ->   56950 pts     377.1 ms      120 MiB
+  [  30]   65536 ->   56945 pts     415.9 ms      127 MiB
+  [  40]   65536 ->   56454 pts     398.9 ms      129 MiB
+  [  50]   65536 ->   56687 pts     473.4 ms      131 MiB
+  [  60]   65536 ->   56751 pts     464.0 ms      133 MiB
+  [  70]   65536 ->   56419 pts     408.6 ms      135 MiB
+  [  80]   65536 ->   56429 pts     406.4 ms      136 MiB
+  [  90]   65536 ->   55948 pts     500.8 ms      138 MiB
+  [ 100]   65536 ->   56222 pts     488.4 ms      139 MiB
+  [ 110]   65536 ->   56157 pts     433.8 ms      140 MiB
+  [ 120]   65536 ->   55769 pts     466.0 ms      141 MiB
+  [ 130]   65536 ->   55892 pts     363.6 ms      142 MiB
+  [ 140]   65536 ->   55656 pts     386.9 ms      143 MiB
+  [ 150]   65536 ->   54967 pts     393.7 ms      145 MiB
+  [ 160]   65536 ->   54486 pts     392.2 ms      146 MiB
+  [ 170]   65536 ->   54481 pts     359.7 ms      147 MiB
+  [ 180]   65536 ->   53447 pts     306.3 ms      148 MiB
+  [ 190]   65536 ->   53182 pts     260.1 ms      151 MiB
+  [ 200]   65536 ->   53484 pts     243.1 ms      152 MiB
+  [ 210]   65536 ->   53358 pts     275.8 ms      153 MiB
+  [ 220]   65536 ->   53962 pts     258.9 ms      155 MiB
+  [ 230]   65536 ->   53697 pts     292.6 ms      157 MiB
+  [ 240]   65536 ->   53704 pts     270.6 ms      159 MiB
+  [ 250]   65536 ->   54038 pts     295.6 ms      160 MiB
+  [ 260]   65536 ->   53890 pts     264.1 ms      162 MiB
+  [ 270]   65536 ->   53544 pts     339.6 ms      164 MiB
+  [ 280]   65536 ->   53328 pts     286.0 ms      166 MiB
+  [ 290]   65536 ->   53294 pts     309.3 ms      168 MiB
+  [ 299]   65536 ->   53339 pts     424.0 ms      170 MiB
+
+Extrayendo malla (1 repeticion(es))...
+Malla: 851194 vertices, 1476683 triangulos
+Guardada en: results_acc2/pipe/full_2.ply  (escritura 6707.5 ms)
+
+Tiempo de pared por etapa (300 muestras, ms):
+  etapa          media      std      p50      p95      max
+  read            8.09     1.58     8.33     8.57    24.97
+  filter          1.87     0.70     1.80     1.87     9.89
+  convert         0.53     0.58     0.47     0.49     8.61
+  register      169.16    75.37   166.66   311.33   478.85
+  transform       2.95     0.22     2.92     3.25     4.50
+  integrate     195.88    18.83   189.56   220.29   324.45
+  TOTAL/scan    378.49    88.31   381.60   528.98   692.20
+
+Extraccion de malla (1 muestras, ms):
+  mesh         3614.42     0.00  3614.42  3614.42  3614.42
+
+Ciclo de scans: 61183.7 ms en total, 4.90 scans/s (pipeline full)
+
+Memoria: RSS final 254 MiB, pico 290 MiB
+Tiempos por scan en: results_acc2/pipe/full_2.timings.csv
