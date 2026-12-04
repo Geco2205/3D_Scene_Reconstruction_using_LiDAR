@@ -1,0 +1,17 @@
+tipo,nombre,eventos,total,media,max
+tiempo_ms,preprocess,300,737.7796,2.45927,5.5133
+tiempo_ms,voxelize,300,3173.7390,10.57913,17.0238
+tiempo_ms,adaptive_threshold,300,0.1055,0.00035,0.0009
+tiempo_ms,icp,300,108284.1469,360.94716,1013.7832
+tiempo_ms,update_threshold,300,0.9409,0.00314,0.0472
+tiempo_ms,update_local_map,300,756.0215,2.52007,6.5700
+tiempo_ms,register_frame,300,113102.8065,377.00935,1028.8922
+tiempo_ms,data_association,9263,104696.8175,11.30269,39.0370
+tiempo_ms,build_linear_system,9263,2918.4710,0.31507,0.9110
+tiempo_ms,solve_6x6,9263,60.9214,0.00658,0.0598
+tiempo_ms,transform_points,9263,491.2050,0.05303,0.6818
+contador,points_cropped,300,16516269,55054.230,57465
+contador,points_source_icp,300,391879,1306.263,2096
+contador,points_map_update,300,2065136,6883.787,11845
+contador,icp_iterations,9263,9263,1.000,1
+contador,correspondences,9263,11864440,1280.842,2096
