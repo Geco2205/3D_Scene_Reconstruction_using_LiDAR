@@ -1,944 +1,740 @@
-# 3D_Scene_Reconstruction_using_LiDAR
+[![.github/workflows/ci.yml](https://github.com/YosysHQ/picorv32/actions/workflows/ci.yml/badge.svg)](https://github.com/YosysHQ/picorv32/actions/workflows/ci.yml)
+
+PicoRV32 - A Size-Optimized RISC-V CPU
+======================================
 
-CPU prototype of a LiDAR scene reconstruction pipeline, developed for the course
-EL5859 Heterogeneous Computing (Instituto Tecnológico de Costa Rica, 2026).
-It turns a sequence of LiDAR scans into a 3D triangle mesh of the environment.
+PicoRV32 is a CPU core that implements the [RISC-V RV32IMC Instruction Set](http://riscv.org/).
+It can be configured as RV32E, RV32I, RV32IC, RV32IM, or RV32IMC core, and optionally
+contains a built-in interrupt controller.
 
-```
-.pcd scans → range filter (NEON/scalar) → KISS-ICP (pose) → VDBFusion (TSDF) → .ply mesh
-```
+Tools (gcc, binutils, etc..) can be obtained via the [RISC-V Website](https://riscv.org/software-status/).
+The examples bundled with PicoRV32 expect various RV32 toolchains to be installed in `/opt/riscv32i[m][c]`. See
+the [build instructions below](#building-a-pure-rv32i-toolchain) for details.
+Many Linux distributions now include the tools for RISC-V (for example
+Ubuntu 20.04 has `gcc-riscv64-unknown-elf`). To compile using those set
+`TOOLCHAIN_PREFIX` accordingly (eg. `make TOOLCHAIN_PREFIX=riscv64-unknown-elf-`).
 
+PicoRV32 is free and open hardware licensed under the [ISC license](http://en.wikipedia.org/wiki/ISC_license)
+(a license that is similar in terms to the MIT license or the 2-clause BSD license).
+
+#### Table of Contents
 
-This repository holds the CPU baseline of the project and the first accelerator
-prototype: the nearest-neighbour search of the registration (`data_association` in
-KISS-ICP) runs on the GPU of an NVIDIA Jetson Nano, written in CUDA (see
-[GPU accelerator](#gpu-accelerator-accelerator-i)). Later stages will optimize the
-accelerator and may use a second one (FPGA, AMD Kria KV260, HLS).
+- [Features and Typical Applications](#features-and-typical-applications)
+- [Files in this Repository](#files-in-this-repository)
+- [Verilog Module Parameters](#verilog-module-parameters)
+- [Cycles per Instruction Performance](#cycles-per-instruction-performance)
+- [PicoRV32 Native Memory Interface](#picorv32-native-memory-interface)
+- [Pico Co-Processor Interface (PCPI)](#pico-co-processor-interface-pcpi)
+- [Custom Instructions for IRQ Handling](#custom-instructions-for-irq-handling)
+- [Building a pure RV32I Toolchain](#building-a-pure-rv32i-toolchain)
+- [Linking binaries with newlib for PicoRV32](#linking-binaries-with-newlib-for-picorv32)
+- [Evaluation: Timing and Utilization on Xilinx 7-Series FPGAs](#evaluation-timing-and-utilization-on-xilinx-7-series-fpgas)
 
-## Youtube Video
 
-This youtube video showcase a little demostration of the pipeline working a seeing the mesh at meshlab.
+Features and Typical Applications
+---------------------------------
 
-https://youtu.be/nKCmF2cM_jg
+- Small (750-2000 LUTs in 7-Series Xilinx Architecture)
+- High f<sub>max</sub> (250-450 MHz on 7-Series Xilinx FPGAs)
+- Selectable native memory interface or AXI4-Lite master
+- Optional IRQ support (using a simple custom ISA)
+- Optional Co-Processor Interface
 
-## What is reused and what we wrote
+This CPU is meant to be used as auxiliary processor in FPGA designs and ASICs. Due
+to its high f<sub>max</sub> it can be integrated in most existing designs without crossing
+clock domains. When operated on a lower frequency, it will have a lot of timing
+slack and thus can be added to a design without compromising timing closure.
 
-| Component | Origin | License |
-|---|---|---|
-| 3D registration (LiDAR odometry) | [KISS-ICP](https://github.com/PRBonn/kiss-icp) `v1.0.0`, copied in the `third_party/kiss_icp/` with the addon of stage timers and an optional GPU hook | MIT |
-| TSDF integration and mesh extraction | [VDBFusion](https://github.com/PRBonn/vdbfusion) `v0.1.6`, used as a library | MIT |
-| Pipeline (`src/main.cpp`) | Written for this project, based on VDBFusion's `examples/cpp/kitti_pipeline.cpp` | — |
-| PCD reader (`src/PcdReader.cpp`) | Written for this project, following the [PCD file format specification](https://pointclouds.org/documentation/tutorials/pcd_file_format.html) | — |
-| Range filter with ARM NEON (`src/RangeFilter.cpp`) | Written for this project | — |
-| Scan ordering, PLY writer, timer (`src/Io.cpp`) | Written for this project | — |
-| Synthetic scan generator (`tools/make_synthetic_scans.py`) | Written for this project | — |
-| GPU data-association module (`gpu/`) and its bridge with KISS-ICP (`third_party/kiss_icp/core/GpuAssociation.hpp`) | Written for this project. The code was drafted with AI assistance from our specifications, then reviewed, compiled, tested and measured by us| — |
+For even smaller size it is possible disable support for registers `x16`..`x31` as
+well as `RDCYCLE[H]`, `RDTIME[H]`, and `RDINSTRET[H]` instructions, turning the
+processor into an RV32E core.
 
+Furthermore it is possible to choose between a dual-port and a single-port
+register file implementation. The former provides better performance while
+the latter results in a smaller core.
 
-
-
-## Dependencies
+*Note: In architectures that implement the register file in dedicated memory
+resources, such as many FPGAs, disabling the 16 upper registers and/or
+disabling the dual-port register file may not further reduce the core size.*
 
-Fedora:
-
-```bash
-sudo dnf install gcc-c++ cmake git eigen3-devel tbb-devel openvdb-devel \
-                 imath-devel boost-devel blosc-devel python3-numpy
-```
+The core exists in three variations: `picorv32`, `picorv32_axi` and `picorv32_wb`.
+The first provides a simple native memory interface, that is easy to use in simple
+environments. `picorv32_axi` provides an AXI-4 Lite Master interface that can
+easily be integrated with existing systems that are already using the AXI
+standard. `picorv32_wb` provides a Wishbone master interface.
 
-Ubuntu (including the Kria):
-
-```bash
-sudo apt install build-essential cmake git libeigen3-dev libtbb-dev \
-                 libopenvdb-dev libboost-iostreams-dev libblosc-dev python3-numpy
-```
+A separate core `picorv32_axi_adapter` is provided to bridge between the native
+memory interface and AXI4. This core can be used to create custom cores that
+include one or more PicoRV32 cores together with local RAM, ROM, and
+memory-mapped peripherals, communicating with each other using the native
+interface, and communicating with the outside world via AXI4.
 
-OpenVDB must come from the system package manager. If CMake cannot find it, the
-configuration stops with an error instead of trying to build it from source.
+The optional IRQ feature can be used to react to events from the outside, implement
+fault handlers, or catch instructions from a larger ISA and emulate them in
+software.
 
-For the optional GPU build (Jetson Nano only) you also need CUDA 10.2 with `nvcc` and a
-system GCC 8 or older as its host compiler.
+The optional Pico Co-Processor Interface (PCPI) can be used to implement
+non-branching instructions in an external coprocessor. Implementations
+of PCPI cores that implement the M Standard Extension instructions
+`MUL[H[SU|U]]` and `DIV[U]/REM[U]` are included in this package.
 
-## Build
 
-```bash
-cmake -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j$(nproc)
-```
+Files in this Repository
+------------------------
 
-KISS-ICP is already in `third_party/kiss_icp/`. The first configuration still needs
-internet access to download VDBFusion and the libraries that KISS-ICP fetches (Sophus and
-robin-map).
- 
-To offload the data association to the GPU (Jetson Nano), add `-DRECON_GPU=ON`; see
-[GPU accelerator](#gpu-accelerator-accelerator-i). Without that option nothing about the GPU is compiled.
-
-## Quick test (no dataset needed)
-
-```bash
-python3 tools/make_synthetic_scans.py --out data/synthetic --scans 20
-./build/recon --scans data/synthetic --out synthetic.ply
-```
-
-Expected: the program prints the mesh size and the average time per stage, and
-writes `synthetic.ply`. This only checks that everything builds and runs; the
-synthetic scene is too simple to evaluate registration accuracy.
-
-## Data
-
-We use the [Newer College Dataset](https://ori-drs.github.io/newer-college-dataset/)
-(2020, Ouster OS1-64 at 10 Hz), sequence 01 "short experiment".
-
-### Option A: sample (300 scans, ~30 s of walking)
- 
-A ready-to-use sample with the matching ground-truth poses is attached to the
-[v1.0.0 release](https://github.com/Geco2205/3D_Scene_Reconstruction_using_LiDAR/releases/tag/v1.0.0):
- 
-```bash
-wget https://github.com/Geco2205/3D_Scene_Reconstruction_using_LiDAR/releases/download/v0.1.0/ncd_sample.zip
-unzip ncd_sample.zip -d data
-./build/recon --scans data/ncd_sample/scans --out sample.ply --icp-voxel 1.0
-```
-
-### Option B: full dataset
-
-1. Request access through the form on the dataset website.
-2. In `2020-ouster-os1-64-realsense`, open the folder of sequence 01 (short
-   experiment) and download `raw_format/ouster_zip_files/` (10 zips)
-   and `ground_truth/`.
-3. Unzip all 10 files into the same folder. The scans are spread across the zips
-   without temporal order, so all of them are needed to get a continuous sequence:
-```bash
-mkdir -p data/ncd
-for z in ouster_scan-*.zip; do unzip -jq "$z" -d data/ncd; done
-rm -f data/ncd/*"(1)".pcd    # one file is duplicated in the zips
-ls data/ncd | wc -l           # expected: 15301
-```
-### Option C: your own scans
-
-`recon` works with any LiDAR sequence stored as one PCD file per scan, not only with the Newer College Dataset.
-
-| Requirement | Detail |
-|---|---|
-| Format | PCD with `DATA ascii` or `DATA binary`. `binary_compressed` is not supported: the reader stops with an error asking to convert the file |
-| Fields | `x`, `y` and `z` as `float32` (`SIZE 4`, `TYPE F`). Any other field (intensity, ring, time, ...) is ignored, in any order |
-| Invalid points | Points with `NaN` or infinite coordinates are dropped. In ASCII files, empty lines, `#` comments and truncated lines are skipped |
-| Frame | One file is one scan, with the points in the sensor frame. Per-point timestamps are not used (deskewing is off) |
-| File names | One directory, `.pcd` extension. Scans are sorted by the numbers in the name (first number, then the second, ...): `cloud_<sec>_<nsec>.pcd` or `000001.pcd`, `000002.pcd`, ... A name without numbers goes last, sorted alphabetically |
-| Other formats | `.bin`, `.ply` or `.las` must be converted to PCD first (for example with PCL or Open3D) |
-
-Adjust these options to the new sensor and scene:
-
-| Option | Default | When to change it |
-|---|---|---|
-| `--min-range`, `--max-range` | `1.0`, `60.0` m | Match the sensor: drop returns from the sensor body or beyond its useful range |
-| `--icp-voxel` | `0.50` m | KISS-ICP voxel size (the 300-scan sample uses `1.0`) |
-| `--tsdf-voxel` | `0.10` m | Mesh resolution: smaller voxels give more detail and use more memory |
-| `--max-scans` | `0` (all) | Process only the first N scans to test the setup quickly |
-| `--timing-csv` | none | Write per-stage timings |
-
-```bash
-./build/recon --scans data/my_scene --out my_scene.ply \
-    --icp-voxel 1.0 --max-range 30 --max-scans 20 --timing-csv my_scene_timings.csv
-```
-
-If something is wrong with a file, the program stops with one of these messages:
-
-| Message | Cause |
-|---|---|
-| `No se encontraron archivos .pcd en <dir>` | The directory has no `.pcd` files |
-| `PCD sin campos x/y/z` | The file has no fields named exactly `x`, `y` and `z` |
-| `se esperaba x/y/z como float32` | The coordinates are not `float32`; convert them |
-| `PCD binary_compressed no soportado` | Convert the file to `binary` or `ascii` |
-
-
-## Program flow
-
-Flow of `src/main.cpp` for one scan. Stages A, B and C are the three threads of
-`--pipeline full` (see [Optimizations](#optimizations)).
-
-[![Flowchart of recon](docs/diagrams/recon_flowchart.png)](docs/diagrams/recon_flowchart.png)
-
-
-## Usage
- 
-```bash
-./build/recon --scans <dir> [options]
-```
- 
-| Option | Default | Description |
-|---|---|---|
-| `--scans <dir>` | required | Directory with the `.pcd` scans |
-| `--out <file>` | `mesh.ply` | Output mesh |
-| `--max-scans <n>` | `0` (all) | Number of scans to process |
-| `--tsdf-voxel <m>` | `0.10` | TSDF voxel size |
-| `--icp-voxel <m>` | `0.50` | KISS-ICP voxel size |
-| `--min-range <m>` | `1.0` | Minimum point range |
-| `--max-range <m>` | `60.0` | Maximum point range |
-| `--timing-csv <file>` | — | Write per-stage timings to a CSV file |
-| `--pipeline <mode>` | `off` | Task parallelism: `off`, `prefetch` or `full` (see [Optimizations](#optimizations)) |
- 
-Environment variables:
- 
-| Variable | Description |
-|---|---|
-| `KISS_USE_GPU=1` | Run the data association on the GPU (needs a build with `-DRECON_GPU=ON`). Without it the CPU path runs |
-| `KISS_PROFILE_OUT=<file>` | Write the timers and counters of KISS-ICP to a CSV file when the program ends |
- 
-The timer table of KISS-ICP is printed to `stderr` at the end of every run.
- 
-Scans are processed in timestamp order. File names follow
-`cloud_<sec>_<nsec>.pcd` and are sorted numerically, because the nanosecond
-field does not always have 9 digits.
-
-## Outputs
- 
-- **`<out>.ply`**: triangle mesh (ASCII PLY). Open it with MeshLab or CloudCompare.
-- **`<timing-csv>`**: one row per scan. For each stage (`read`, `filter`,
-  `convert`, `register`, `transform`, `integrate`) there is a wall-clock column
-  `<stage>_ms` and a process CPU-time column `<stage>_cpu_ms`, plus
-  `scan, points_in, points_kept` and `rss_kb` (resident memory after the scan).
-- **`<mesh-csv>`**: one row per mesh extraction with
-  `repeat, mesh_ms, mesh_cpu_ms, vertices, triangles`.
-- **`$KISS_PROFILE_OUT`** (optional): one row per timer or counter inside KISS-ICP
-  (`data_association`, `build_linear_system`, `gpu_run`, ... and `icp_iterations`,
-  `correspondences`, `gpu_iterations`), with columns `tipo, nombre, eventos, total,
-  media, max`.
-
-## Viewing the mesh
- 
-We use [MeshLab](https://www.meshlab.net/) to inspect the reconstruction.
- 
-Fedora:
- 
-```bash
-sudo dnf install meshlab
-```
- 
-Ubuntu:
- 
-```bash
-sudo apt install meshlab
-```
- 
-Open the mesh:
- 
-```bash
-meshlab sample.ply
-```
- 
-If the 3D view is blank (common on Wayland, the default on Fedora and recent
-Ubuntu), launch it with:
- 
-```bash
-QT_QPA_PLATFORM=xcb meshlab sample.ply
-```
-  
-
-### Per-stage instrumentation
-
-The pipeline is instrumented so that each stage is measured with two clocks:
-wall time (`steady_clock`) and process CPU time (`CLOCK_PROCESS_CPUTIME_ID`,
-summed over all threads). Their ratio is the average number of cores the stage
-used, which is what tells a stage that is slow apart from one that is already
-parallel. Memory is read from `/proc/self/statm` at the end of every scan, and
-the process peak from `getrusage`.
-
-The stages are `read`, `filter`, `convert`, `register`, `transform` and
-`integrate`. `transform` (mapping the points into the global frame) is measured
-separately from the TSDF integration: in the original code that loop sat inside
-the integration timer and inflated it.
-
-
-#### Running it
- 
-```bash
-tools/run_profile.sh --label pc1-nicole --scans data/ncd_sample/scans --icp-voxel 1.0
-```
- 
-Plug in laptops and close other programs first, because on battery the
-processor lowers its frequency and the times stop being comparable. On a
-desktop CPU it takes about 3 minutes; on the Kria or the Jetson it takes longer,
-mostly because of the 101 mesh repetitions.
- 
-It writes `results/<label>/` with `timings.csv`, `mesh.csv`, `system.txt` and
-`run.log`. Mesh extraction happens once per sequence, so it is repeated on the
-final volume (`--mesh-repeats`, 101 by default) to reach more than 100 samples
-per stage, as the project requires. The 300-scan sample gives 300 samples for
-every per-scan stage.
- 
-`system.txt` records the arguments, compiler, build flags, commit, CPU model
-and thread count, so that a difference between machines can be explained rather
-than guessed.
-
-
-#### Analyzing it
- 
-```bash
-python3 tools/analyze_profile.py results
-```
- 
-It reads every `results/*/timings.csv` and writes to `results/analysis/`:
- 
-| File | Content |
-|---|---|
-| `summary.md` | Per machine: n, mean, std, 95 % CI, min, p50, p95, max, share of the scan time and CPU/wall ratio for each stage, plus memory and throughput. A cross-machine comparison table when there is more than one machine. |
-| `summary.csv` | The same statistics in tabular form |
-| `fig_breakdown.png` | Mean time per scan split by stage, one bar per machine |
-| `fig_stages_box.png` | Distribution of every stage per machine (log scale) |
-| `fig_timeline_<label>.png` | Time per scan and resident memory along the sequence |
- 
-`--skip-first N` drops the first `N` scans of every machine as warm-up (the
-first registrations are cheaper because the local map is still empty).
- 
-The script checks that every stage has more than 100 samples and reports which
-ones fall short, since with fewer samples the confidence interval of the mean
-is not useful.
-
-## Optimizations
- 
-The optimizations were chosen and applied following the course material,
-mainly Chapter 2 (*Sistemas multiprocesador y su programación*). The chapter
-gave both the method (measure the baseline, find where the time goes, optimize,
-measure again) and the techniques: task parallelism with producer-consumer
-queues and ping-pong buffers, compiler options (`-march=native`, LTO), and data
-layout as a structure of arrays aligned to the cache line.
-
-> **Are the optimizations incremental?** No: they are evaluated one at a time, not cumulatively. Every variant changes a single factor with respect to `base` and is compared with the same baseline, so the effect of each optimization can be isolated. The only cumulative variant is `all`, which combines them to check whether the gains add up (they do on PC1; on PC2 `all` equals `full`, and on the Kria it is lower). The GPU accelerator is a separate step measured on the Jetson Nano: the same binary runs on the CPU and, with `KISS_USE_GPU=1`, on the GPU.
- 
-Each optimization can be switched on or off independently, so its effect is
-always measured against the same baseline. With the default build and
-`--pipeline off`, the program is the baseline.
- 
-| Switch | Where | Default | Effect |
-|---|---|---|---|
-| `RECON_OPT_NATIVE` | CMake | `OFF` | `-march=native` (x86) / `-mcpu=native` (ARM), also applied to KISS-ICP and VDBFusion |
-| `RECON_OPT_LTO` | CMake | `OFF` | Link-Time Optimization (`-flto`) |
-| `RECON_OPT_SOA_ALIGNED` | CMake | `OFF` | Point arrays aligned to 64 bytes and branch-free compaction in the reader and the filter |
-| `RECON_OPT_NEON` | CMake | `ON` | NEON intrinsics in the range filter (ARM only) |
-| `--pipeline` | runtime | `off` | `prefetch` or `full` task parallelism, described below |
- 
-### How it is measured
- 
-`tools/run_optimizations.sh` builds every variant, runs each one on the 300-scan
-sample through `tools/run_profile.sh` and writes the comparison table to
-`results/opt-<label>/analysis/summary.md`:
-
-```bash
-tools/run_optimizations.sh --label pc-<name> --scans data/ncd_sample/scans --icp-voxel 1.0
-```
- 
-Each variant changes one thing with respect to `base`, except `all`, which
-combines everything. Laptops must stay plugged in, with no other heavy programs
-open, because on battery the CPU lowers its frequency and the variants stop
-being comparable. With `--pipeline` the stages overlap, so the sum of the stage
-times is no longer the time per scan: throughput is computed from the measured
-period between finished scans (`done_ms` column), and the speedup is taken
-against `base` on the same machine.
-
-### Where the time goes
- 
-In the baseline of the four machines measured so far, registration (KISS-ICP)
-and TSDF integration (VDBFusion) take between 96 % and 98 % of the time per scan,
-while reading, filtering and converting the points take less than 2 % (per-stage
-times in [Expected results](#expected-results)):
- 
-| Machine | Register + integrate | Read + filter + convert |
-|---|---:|---:|
-| PC1 (i3-1115G4) | 97.1 % | 1.3 % |
-| PC2 (i5-1135G7) | 96.3 % | 1.7 % |
-| Kria KV260 (Cortex-A53) | 97.8 % | 1.4 % |
-| Jetson Nano (Cortex-A57, 5 W) | 98.3 % | 1.2 % |
- 
-By Amdahl's law, speeding up only the reader and the filter can improve the
-whole scan by less than 2 %. The optimizations that can matter are the ones
-that reach the libraries or that run the two heavy stages at the same time.
-
-### Applied
- 
-**Task parallelism (`--pipeline`).** Load, register and integrate are organized as a producer-consumer pipeline, each stage in its own thread, connected by bounded FIFO queues of capacity 2, following a scheme similar to the ping-pong buffers of Chapter 2. The scans are registered and integrated in the same order as in the sequential run; on PC2 the mesh was verified to have the same number of vertices and triangles as the baseline in both pipeline modes. `prefetch` only hides the load stage, which is less than 2 % of the time, and gives 1.00×. `full` also overlaps registration of scan *k+1* with integration of scan *k* and gives **1.48×** on PC2 (period 50.8 → 34.3 ms). Integration runs on a single core (CPU/wall of 1.00 on the three machines), and with `full` the period (34.27 ms) is almost equal to the integration time (34.18 ms), so integration is now the bottleneck of the pipeline.
- 
-**`-march=native` / `-mcpu=native`.** It lets the compiler use the CPU's extensions (AVX2/FMA, Cortex-A tuning), also in KISS-ICP and VDBFusion. It gives **1.03×** on PC2. The limited gain is consistent with OpenVDB and TBB being precompiled dependencies that these flags do not reach, although this test does not attribute the difference to that cause alone. The binary is not portable, and the mesh differs from the baseline by 3 triangles out of 1 476 686, attributable to changes in floating-point code generation; FMA was not isolated as the only cause.
- 
-**LTO.** It allows inlining across files and across the libraries built from source. No measurable improvement was observed (**1.00×**).
- 
-**Aligned SoA and branch-free compaction.** The point arrays are aligned to 64 bytes (one cache line) and written by index without branches. `read` goes from 0.54 to 0.46 ms and `filter` from 0.18 to 0.09 ms, but the overall result is **0.98×**, so no improvement of the total time was observed, as Amdahl's law predicts for stages that take less than 2 % of the time.
- 
-**NEON in the range filter.** It was already in the prototype; the new switch only turns it off (`noneon`) so its effect can be measured on the Kria or the Jetson.
-
-### Not applied
- 
-Thread affinity was not applied because the profiling did not show evidence that thread migrations were a bottleneck, and part of the parallelism is managed internally by external libraries (TBB in KISS-ICP). NUMA-aware allocation does not apply because every target machine has a single socket.
- 
-`-ffast-math` and `-Ofast` were discarded because, as the course notes warn, they can change numerical results and the handling of special cases such as NaN and infinity, which the reader relies on to drop invalid points. PGO was not applied because of the extra cost of generating a representative profile and rebuilding, prioritizing more direct and reproducible optimizations for this prototype.
- 
-KISS-ICP and VDBFusion were not modified with manual SIMD intrinsics. The stage-level profiling did not show which internal loops would justify them, and the course material recommends trying autovectorization, checking the compiler reports and measuring before resorting to intrinsics. The finer timers added later inside KISS-ICP showed that `data_association` is the hotspot (92.6 % of the registration and 60.5 % of the scan on the Jetson Nano). Instead of vectorizing it on the CPU, it was offloaded to the GPU (see [GPU accelerator](#gpu-accelerator-accelerator-i)); manual SIMD on the CPU path of `data_association` was not tried. TSDF integration is left for the next accelerator prototypes. The SoA layout was not extended past the filter because both libraries take `Eigen::Vector3d` arrays in their API; the GPU path has to flatten the map and the scan into plain arrays, which costs about 7 ms per scan on the Jetson Nano. Mesh extraction was not parallelized because it runs once per sequence and does not affect throughput per scan.
-
-## Expected results
- 
-### Without optimizations (baseline)
- 
-Mean time per stage, in ms per scan, over the 300-scan sample with the default
-build and `--pipeline off`:
- 
-| Stage | PC1 (i3-1115G4) | PC2 (i5-1135G7) | Kria KV260 (Cortex-A53) | Jetson Nano (Cortex-A57) |
-|---|---:|---:|---:|---:|
-| read | 0.72 | 0.54 | 4.99 | 4.24 |
-| filter | 0.26 | 0.18 | 2.16 | 1.95 |
-| convert | 0.16 | 0.14 | 0.84 | 0.48 |
-| register | 45.67 | 21.32 | 305.09 | 374.83 |
-| transform | 1.34 | 0.99 | 4.35 | 2.88 |
-| integrate | 38.50 | 27.57 | 249.27 | 189.90 |
-| **Total per scan** | **86.65** | **50.74** | **566.71** | **574.28** |
- 
-Sources: `results/pc1-nicole/`, `results/opt-pc2-keilin/base/`,
-`results/kria-gonzalo/` and `results/jetson-gpu/` (CPU path of the GPU build, second run).
- 
-### With optimizations
- 
-Throughput in scans/s over the 300-scan sample, with the speedup against `base`
-on the same machine (from the `Ciclo de scans` line of
-`results/opt-<label>/<variant>/run.log`):
- 
-| Variant | PC1 (i3-1115G4) | PC2 (i5-1135G7) | Kria KV260 |
-|---|---:|---:|---:|
-| base | 11.75 (1.00×) | 19.68 (1.00×) | 1.72 (1.00×) |
-| prefetch | 11.81 (1.00×) | 19.70 (1.00×) | 1.75 (1.01×)|
-| full | 14.07 (1.20×) | 29.17 (1.48×) | 2.51 (1.46×)|
-| native | 12.09 (1.03×) | 20.33 (1.03×) | 1.73 (1.00×)|
-| lto | 11.56 (0.98×) | 19.67 (1.00×) | 1.74 (1.01×)|
-| soa | 12.12 (1.03×) | 19.37 (0.98×) | 1.75 (1.02×)|
-| all | 17.93 (1.53×) | 29.06 (1.48×) | 2.16 (1.25×)|
-| noneon (ARM only) | — | — | 1.73 (1.00×)|
-
-> **Kria baseline note.** The first `base` run showed anomalous file-I/O
-> behavior in the `read` stage. The variant was repeated under the same
-> configuration, obtaining 1.72 scans/s. This rerun is used as the reference
-> for the Kria optimization speedups reported above.
- 
-The earlier baseline profiling and the optimization matrix were collected in
-different revisions of the prototype. Therefore, the optimization speedups
-reported here are computed against the `base` variant from the same optimization
-experiment.
- 
-On the Kria KV260, the `full` task-parallel pipeline increased throughput
-from 1.72 to 2.51 scans/s (**1.46×**). The combined `all` variant reached
-2.16 scans/s (**1.25×**), showing that enabling every optimization together
-did not outperform the task-parallel pipeline by itself on this platform.
-
-
-## GPU accelerator (Accelerator I)
- 
-The nearest-neighbour search of the registration (`data_association` in KISS-ICP) runs on
-the GPU of an NVIDIA Jetson Nano, written in CUDA. Everything else (linear system, solver,
-pose update, TSDF integration) stays on the CPU. The result is identical to the CPU
-(same counters, same mesh) and the scan is **1.27×** faster.
- 
-### What is accelerated and why
- 
-On the Jetson Nano CPU, `data_association` takes **60.5 %** of the time per scan and
-**92.6 %** of the registration stage. The accelerator rule of the course asks for the
-offloaded functions to cover at least 50 % of the execution time; TSDF integration
-(33 %) alone does not reach it.
- 
-| Stage (Jetson Nano, CPU, ms per scan) | Time | Share |
-|---|---:|---:|
-| read + filter + convert + transform | 9.6 | 1.7 % |
-| register | 374.8 | 65.3 % |
-| &nbsp;&nbsp;↳ of which `data_association` | 347.2 | 60.5 % |
-| integrate (TSDF) | 189.9 | 33.1 % |
-| **Total** | **574.3** | 100 % |
- 
-Each scan runs about 31 ICP iterations (9,263 in the 300-scan sample). Every iteration
-looks for the nearest map point of about 1,300 scan points, and every point is
-independent of the others, which is what a GPU is good at.
- 
-### How it works
- 
-For one scan point, one GPU thread:
- 
-1. finds the voxel it falls in (`floor(p / voxel_size)`, `floor` and not truncation so
-   that negative coordinates land in the right voxel),
-2. visits that voxel and its 26 neighbours,
-3. locates each voxel in the voxel list with a binary search (the list is sorted
-   lexicographically by `x`, then `y`, then `z`),
-4. measures the distance to every point of each voxel and keeps the first minimum
-   (strict `<`, as KISS-ICP does),
-5. accepts it only if it is closer than `max_dist`.
-The voxel map of KISS-ICP (a hash table) is flattened into four plain arrays: `coords`
-(x, y, z per voxel), `start` and `count` (where the points of a voxel are in `pts`) and
-`pts` (all points). The map is uploaded **once per scan** because it does not change
-during the ICP loop; only the scan points and the results move on every iteration.
-
-
-[![Registration with GPU data association](docs/diagrams/registration_gpu.png)](docs/diagrams/registration_gpu.png)
-
-The shaded box is the only step that runs on the GPU; the double-bordered boxes are
-KISS-ICP code. If any GPU call fails, the scan continues on the CPU path.
-
-
-Files involved:
- 
-| Path | What it is |
-|---|---|
-| `gpu/voxel_search.h`, `gpu/sort_voxels.h`, `gpu/associate_one.h` | The search itself. Tagged `HD` (host + device): the same code compiles for the CPU and the GPU, so the CPU tests validate what runs on the GPU |
-| `gpu/gpu_associate.h`, `gpu/gpu_associate.cu` | CUDA module with a plain C interface: `gpu_init`, `gpu_set_map`, `gpu_run`, `gpu_free`, `gpu_get_timing` |
-| `third_party/kiss_icp/` | KISS-ICP `v1.0.0` with our changes.|
-| `third_party/kiss_icp/core/GpuAssociation.hpp` | Bridge: flattens the map and the scan, calls the module and builds the correspondences |
-| `cmake/ReconGpu.cmake` | `RECON_GPU` option: builds `gpu/` with `nvcc` and links it |
- 
-Main design decisions: `double` precision so the result matches the CPU exactly (`float`
-and FP16 are left for the next stage); strict `<` and `sqrt` distances with the same
-summation order as Eigen, so ties are broken like on the CPU; `--fmad=false` so `nvcc`
-does not fuse multiply-adds; explicit `cudaMalloc`/`cudaMemcpy`, so every transfer can be
-measured; buffers reserved once in `gpu_init`; the map is sorted inside `gpu_set_map`, so
-nobody can forget to sort it; and if any GPU call fails the error is printed, counted in
-`gpu_fallbacks`, and that scan finishes on the CPU with the correct result.
-
-### Build and run (Jetson Nano)
- 
-Requirements: CUDA 10.2 (`/usr/local/cuda/bin/nvcc`) and a system GCC 8 or older as the
-`nvcc` host compiler (GCC 7.5 on Ubuntu 18.04). No `sudo` is needed.
- 
-```bash
-cmake -B build-gpu -DCMAKE_BUILD_TYPE=Release -DRECON_GPU=ON
-nohup nice -n 19 cmake --build build-gpu -j1 > build-gpu.log 2>&1 < /dev/null &
-```
- 
-`-j1` because the Jetson Nano has 2 GB of RAM. Extra CMake options: `RECON_NVCC`
-(default `/usr/local/cuda/bin/nvcc`), `RECON_CUDA_ARCH` (`sm_53`),
-`RECON_CUDA_HOST_COMPILER` (`/usr/bin/g++`) and `RECON_CUDA_LIBDIR`
-(`/usr/local/cuda/lib64`). On the shared course board the project is built with the
-conda GCC 12 toolchain; pass the same compiler and prefix flags as for the CPU build
-and add `-DRECON_GPU=ON`.
- 
-The same binary runs on the CPU or on the GPU:
- 
-```bash
-# CPU
-KISS_PROFILE_OUT=cpu.csv ./build-gpu/recon --scans data/ncd_sample/scans --icp-voxel 1.0 --out cpu.ply
-# GPU
-KISS_USE_GPU=1 KISS_PROFILE_OUT=gpu.csv ./build-gpu/recon --scans data/ncd_sample/scans --icp-voxel 1.0 --out gpu.ply
-```
-
-Expected lines in `gpu.csv` for the 300-scan sample (the first two must be identical to
-the CPU run, `gpu_iterations` must equal `icp_iterations`, and `gpu_fallbacks` must not
-appear):
- 
-```
-contador,gpu_iterations,9263,9263,1.000,1
-contador,icp_iterations,9263,9263,1.000,1
-contador,correspondences,9263,11864440,1280.842,2096
-```
- 
-The two `.ply` files must be identical (`md5sum cpu.ply gpu.ply`). The columns of the CSV
-are `tipo, nombre, eventos, total, media, max` (kind, name, events, total, mean, max).
- 
-For the per-scan profile with the GPU enabled:
- 
-```bash
-KISS_USE_GPU=1 tools/run_profile.sh --label jetson-gpu --scans data/ncd_sample/scans \
-    --icp-voxel 1.0 --bin build-gpu/recon
-```
-
-### Results
- 
-Measured on the Jetson Nano 2 GB (2 Cortex-A57 cores, 5 W power mode, GPU limited to
-614.4 MHz), 300 scans, `--icp-voxel 1.0`, `--pipeline off`. Four runs in alternating order
-(CPU, GPU, CPU, GPU) on the shared board. The CPU reference is the second CPU run: in the
-first one the `read` stage was slow because the files were not in the disk cache yet.
- 
-**Same result as the CPU**
- 
-| Check | CPU (2 runs) | GPU (2 runs) |
-|---|---|---|
-| ICP iterations | 9,263 | 9,263 |
-| Correspondences | 11,864,440 | 11,864,440 |
-| Iterations served by the GPU | — | 9,263 (all) |
-| `gpu_fallbacks`, `gpu:` messages, `CUDA error` | — | none |
-| Final mesh hash (first 12 hex digits) | `1ebf710cb8e2` | `1ebf710cb8e2` |
- 
-**Time per scan (ms, 300 samples per stage)**
- 
-| Stage | CPU | GPU | Speedup |
-|---|---:|---:|---:|
-| read | 4.2 | 4.5 | |
-| filter | 1.9 | 1.9 | |
-| convert | 0.5 | 0.5 | |
-| **register** | **374.8** | **251.8** | **1.49×** |
-| transform | 2.9 | 3.2 | |
-| integrate (TSDF) | 189.9 | 191.5 | no change |
-| **Total per scan** | **574.3** | **453.3** | **1.27×** |
-| Scans per second | 1.74 | 2.20 | |
-| `data_association` (GPU: includes flattening and uploading the map) | 347.2 | 208.1 | **1.67×** |
- 
-**Statistics (ms per scan; GPU is the mean of its two runs)**
- 
-| Stage | CPU mean | CPU std | CPU p50 | CPU p95 | GPU mean | GPU std | GPU p50 | GPU p95 |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| register | 374.8 | 211.9 | 374.9 | 743.5 | 251.8 | 131.9 | 245.9 | 485.7 |
-| integrate | 189.9 | 16.2 | 184.2 | 211.2 | 191.4 | 15.7 | 186.1 | 211.7 |
-| **Total per scan** | 574.3 | 222.4 | 565.9 | 950.6 | 453.3 | 142.7 | 449.2 | 695.4 |
- 
-The speedup is 1.26× on the median of the total and 1.37× on the 95th percentile: the GPU
-helps most in the heaviest scans.
- 
-**Where the GPU cost goes (ms per scan)**
- 
-| Part | ms | Share |
-|---|---:|---:|
-| `gpu_run` (copies + kernel) | 195.5 | 93.9 % |
-| `gpu_set_map` (sort + upload the map) | 5.7 | 2.7 % |
-| `gpu_flatten_map` | 3.5 | 1.7 % |
-| `gpu_build_pairs` | 3.1 | 1.5 % |
-| `gpu_flatten_source` | 0.4 | 0.2 % |
-| **Total** | **208.1** | 100 % |
- 
-In an isolated benchmark, the kernel was about 78 % of `gpu_run` and the two copies about
-17 %. The glue code with KISS-ICP costs about 7 ms per scan (3.3 %).
- 
-Sources: `results/jetson-gpu/` (`full_cpu_*.csv`, `full_gpu_*.csv` and the matching
-`.out` files).
-
-### Observations and limits
- 
-- **The speedup is bounded.** Even with a free `data_association`, the scan would be at
-  most 2.54× faster. With the GPU, TSDF integration (191 ms, 42 % of the scan) is as large
-  as the registration.
-- **CPU work that was not offloaded became slower** in the GPU runs: `build_linear_system`
-  goes from 9.7 to 21.9 ms, `transform_points` goes from 1.55 to 2.63 ms and `update_local_map` goes from 2.48 to 4.24 ms
-  per scan (+15.6 ms in total, consistent across both runs). The cause was not measured;
-  it may be that the two CPU cores idling while the iteration waits for the GPU and the
-  correspondences now being built by a single thread.
-- **The GPU clock is limited to 614.4 MHz** (`max_freq`, 5 W mode; the hardware allows up
-  to 921.6 MHz). It also ramps up in steps when it receives load (about 2 s from 76.8 to
-  614.4 MHz), so isolated measurements need a warm-up of a few seconds.
-- One dataset, one board, two runs per mode, and a shared board with other users.
-  `--pipeline off` was used in all GPU measurements; `prefetch` and `full` were not
-  measured with the GPU.
-- This is the baseline accelerator, no optimizations were applied.
-
-### Parameters and constants
- 
-| Parameter | Value | Where |
-|---|---|---|
-| Threads per block | 128 | `gpu/gpu_associate.cu` |
-| GPU capacity: voxels / map points / scan points | 65,536 / 1,048,576 / 16,384 (about 27 MB) | `third_party/kiss_icp/core/GpuAssociation.hpp` |
-| KISS-ICP voxel size | 1.0 m | `--icp-voxel 1.0` |
-| TSDF voxel size | 0.10 m | `--tsdf-voxel` (default) |
-| Range filter | [1, 60] m | `--min-range`, `--max-range` |
-| Points per voxel (maximum) | 20 | KISS-ICP configuration |
-| CUDA architecture | `sm_53` | `RECON_CUDA_ARCH` |
-| `nvcc` flags | `-std=c++14 --fmad=false -O2` | `cmake/ReconGpu.cmake` |
-| Return codes | `-1` map does not fit, `-2` too many scan points, `-3` CUDA failure, `-4` no map loaded | `gpu/gpu_associate.h` |
-
-## GPU accelerator II (ICP loop on the GPU)
-
-Accelerator I moved the nearest-neighbour search to the GPU, but every ICP iteration still
-copied the scan points to the device, copied the indices back, built the list of
-correspondences, assembled the linear system and moved the points on the CPU. Accelerator II
-keeps the scan points in device memory for the whole ICP loop: association, the normal
-equations and the point transform run on the GPU, and only the 28 sums of the linear system
-come back. The 6x6 solve, `SE3::exp` and the convergence test stay on the CPU. It is enabled
-with `KISS_GPU_LOOP=1` on top of `KISS_USE_GPU=1`; without it, Accelerator I runs as before.
-
-### How it works
-
-Per scan, the scan points are uploaded once (`gpu_set_source`). Per ICP iteration:
-
-1. `gpu_run_device` runs the association kernel on the points already in device memory. It
-   is asynchronous and writes the neighbour indices into a device buffer.
-2. `gpu_normal_eq` runs one thread per correspondence. Each thread computes its part of
-   J^T w J (upper triangle, 21 values), J^T w r (6 values) and a counter (1 value) with
-   `normal_eq_one`, the Geman-McClure weight of KISS-ICP. A block of 128 threads reduces its
-   28 values with a fixed tree in shared memory, and the host adds the per-block partial sums
-   in block order.
-3. The CPU solves the 6x6 system with `ldlt`, as before, and checks convergence.
-4. `gpu_transform` applies the increment to the points in place (the increment, not the
-   accumulated `T_icp`).
-
-Design decisions:
-
-- **Deterministic reduction.** `double` `atomicAdd` does not exist on `sm_53`, and even where
-  it exists its order depends on scheduling. The reduction tree and the final sum have a
-  fixed order, so the same input always gives the same bits.
-- **Same arithmetic as the CPU where it matters.** `transform_one` reproduces
-  `Sophus::SE3d * p` step by step (quaternion rotation, no rotation matrix). It was checked
-  against Sophus 1.22.10 with 2 million points and no coordinate differed (a local test, not
-  part of the repository). The initial guess is still applied on the CPU, so the GPU starts
-  from the same bits as the CPU loop.
-- **The sums are not bit-identical to KISS-ICP.** The CPU adds them with TBB in an order that
-  changes from run to run. On synthetic scans the final poses differ by about 1e-15. On the
-  real sample the iteration count, the correspondences and the mesh are identical.
-- **Fallback.** If any GPU call fails, the error is printed and counted in `gpu_fallbacks`,
-  the points are rebuilt on the CPU from the original frame and the accumulated pose, and the
-  CPU loop continues from the same iteration.
-
-Files involved:
-
-| Path | What it is |
-|---|---|
-| `gpu/normal_eq_one.h`, `gpu/transform_one.h` | Per-point arithmetic, tagged `HD` (host + device) so CPU tests and the kernel share the same code |
-| `gpu/gpu_icp.h`, `gpu/gpu_icp.cu` | CUDA module with a plain C interface: `gpu_icp_init`, `gpu_icp_free`, `gpu_normal_eq`, `gpu_transform` |
-| `gpu/gpu_associate.h`, `gpu/gpu_associate.cu` | Additive: `gpu_set_source`, `gpu_run_device`, `gpu_dev_src`, `gpu_dev_pts`, `gpu_dev_idx`. `gpu_run` is unchanged |
-| `third_party/kiss_icp/core/GpuAssociation.hpp` | `SetSource`, `LoopIteration`, `Transform` and the verification mode |
-| `third_party/kiss_icp/core/Registration.cpp` | The GPU loop inside `AlignPointsToMap`; the CPU loop is unchanged |
-| `cmake/ReconGpu.cmake` | Also builds `gpu_icp.cu` into `libgpu_assoc.a` |
-
-### Build and run
-
-The build is the same as for Accelerator I (`-DRECON_GPU=ON`). The loop adds two environment
-variables:
-
-```bash
-# Accelerator I: association on the GPU
-KISS_USE_GPU=1 ./build-gpu/recon --scans data/ncd_sample/scans --icp-voxel 1.0 --out gpu.ply
-# Accelerator II: the whole ICP loop on the GPU
-KISS_USE_GPU=1 KISS_GPU_LOOP=1 ./build-gpu/recon --scans data/ncd_sample/scans --icp-voxel 1.0 --out loop.ply
-# Validation: every iteration is also computed on the CPU and compared
-KISS_USE_GPU=1 KISS_GPU_LOOP=1 KISS_GPU_CHECK=1 ./build-gpu/recon --scans data/ncd_sample/scans --icp-voxel 1.0 --out check.ply
-```
-
-`KISS_GPU_CHECK=1` roughly doubles the cost of the registration, so it is only for
-validation. It records three counters: `gpu_check_relerr_e15` (largest relative difference of
-the linear system, in units of 1e-15; near convergence J^T r is close to zero, so its maximum
-can be large without meaning a real difference), `gpu_check_count_mismatch` (its sum is the
-number of iterations in which the GPU and the CPU found a different number of
-correspondences, and must be 0) and `gpu_check_count_absdiff`.
-
-Expected counters for the 300-scan sample: `icp_iterations` 9,263, `correspondences`
-11,864,440, `gpu_loop_iterations` 9,263, no `gpu_fallbacks`, and the same `.ply` for every
-variant (`md5sum`).
-
-### Results
-
-Measured on the Jetson Nano 2 GB (same conditions as Accelerator I), 300 scans,
-`--icp-voxel 1.0`, `--pipeline off`. Six runs in alternating order (CPU, Accelerator I,
-Accelerator II, twice). The values are the mean of the two runs of each mode.
-
-**Same result as the CPU**
-
-| Check | CPU | Accelerator I | Accelerator II |
-|---|---|---|---|
-| ICP iterations | 9,263 | 9,263 | 9,263 |
-| Correspondences | 11,864,440 | 11,864,440 | 11,864,440 |
-| Final mesh hash (first 12 hex digits) | `1ebf710cb8e2` | `1ebf710cb8e2` | `1ebf710cb8e2` |
-| `gpu_fallbacks` | none | none | none |
-
-
-**Time**
-
-| | CPU | Accelerator I | Accelerator II |
-|---|---:|---:|---:|
-| register (ms per scan) | 372.7 | 251.7 | 236.9 |
-| register speedup vs CPU | 1.00× | 1.48× | **1.57×** |
-| Total time, 300 scans (s) | 174.7 | 135.3 | 131.2 |
-| Total speedup vs CPU | 1.00× | 1.29× | **1.33×** |
-| Scans per second | 1.72 | 2.22 | 2.29 |
-
-Accelerator II is 1.06× faster than Accelerator I in the registration and 1.03× faster in
-total (about 14 ms per scan). The two CPU runs differ by 5.9 % (179.8 s and 169.6 s); the two
-runs of each GPU mode agree within 0.3 %.
-
-**Where the time goes in Accelerator II (ICP loop mode, one run)**
-
-| Region | Per call | Share of `register` |
-|---|---:|---:|
-| `gpu_normal_eq` (association kernel + normal equations + download of the partial sums) | 6.16 ms | 80.1 % |
-| `gpu_transform` | 0.27 ms | 3.5 % |
-| `gpu_run_device` (launch only) | 0.21 ms | 2.7 % |
-| `gpu_set_map` + `gpu_flatten_map` (once per scan) | 5.7 + 3.4 ms | 3.8 % |
-| `solve_6x6` (CPU) | 0.016 ms | 0.2 % |
-
-`gpu_normal_eq` includes the association kernel, because the launch is asynchronous and the
-blocking copy of the partial sums waits for it. In an isolated benchmark the normal equations
-alone take about 0.38 ms for 1,300 points on this board, so the association kernel accounts
-for most of those 6.16 ms: about 5.8 ms per iteration, roughly 180 ms of the 237 ms of
-`register` per scan. This split is an estimate by difference, not a direct measurement.
-
-Sources: `results/jetson-gpu-loop/` (`cpu_*`, `gpu_*` and `loop_*` `.csv`, `.out` and `.err`
-files, and `mesh_md5.txt`).
-
-
-### Observations and limits
-
-- **The gain over Accelerator I is small.** Moving the loop to the GPU removes the copies of
-  the points and the indices and the list of correspondences, but the time is dominated by
-  the association kernel itself.
-- **The ceiling is still the TSDF integration** (about 190 ms per scan, unchanged).
-- **The loop is not bit-identical to KISS-ICP** (see above). The comparison is made with the
-  counters, the mesh hash and, with `KISS_GPU_CHECK=1`, the number of correspondences per
-  iteration.
-- Two runs per mode on a shared board and one dataset. `--pipeline off` in all runs.
-
-### Why the TSDF integration is not offloaded
-
-The TSDF integration (about 190 ms per scan, roughly a third of the cycle) is the
-next-largest cost after the registration, but we decided not to move it to the GPU:
-
-- **It would change the final result.** VDBFusion stores the TSDF and the weights in
-  `openvdb::FloatGrid` (single precision). For every voxel crossed by a ray it applies
-  `new_tsdf = (last_tsdf * last_weight + tsdf * weight) / new_weight` as a
-  read-modify-write on the shared voxel. This weighted average is not associative in
-  floating point, so the stored value depends on the order in which points and rays
-  touch each voxel. `Integrate` processes the points of a scan sequentially
-  (`std::for_each`), and that order defines the reference result. Any parallel version
-  (several rays updating the same voxel, or atomics) would accumulate in a different
-  order and produce slightly different voxel values.
-- **The criterion we use would no longer hold.** Accelerators I and II are validated by
-  producing the same counters and the same mesh hash as the CPU baseline. A parallel
-  TSDF would change the voxel values and therefore the extracted mesh, so that check
-  would fail, and we would need a new, weaker criterion (a tolerance on the mesh)
-  instead of exact equality.
-- **It is not a kernel port, it is a re-implementation.** The volume is a sparse
-  OpenVDB tree accessed through unsafe (non-thread-safe) accessors, and the mesh comes
-  from a separate marching-cubes pass over that grid. Running it on the GPU would mean
-  replacing the sparse grid with a GPU structure (hash or block-sparse grid) and
-  rewriting the DDA ray traversal and the mesh extraction. This is a different
-  algorithm and data structure, not a change that preserves VDBFusion's behavior.
-- **Even the CPU side is not trivially parallel.** The source suggests
-  `std::execution::par` for the point loop, but the unsafe accessors would make that a
-  data race on shared voxels.
-
-For these reasons the TSDF stays on the CPU, and it sets the ceiling of the cycle:
-once the registration is faster than the integration, the pipeline period is bounded
-by the ~190 ms integration step.
-
-## Accelerator II optimization: association kernel
-
-This stage closes the association-kernel optimization identified after Accelerator II.
-Accelerator II already keeps the map and source points on the GPU during ICP, so the
-optimization focuses on the dominant remaining CUDA kernel rather than adding more
-CPU↔GPU transfers.
-
-### Profiling-driven decision
-
-Direct `nvprof` measurements on the same first 20 scans produced 531 calls to each ICP
-kernel. In the Accelerator II baseline, `associate_kernel` accounted for about **94.6% of
-GPU activity** and averaged **8.53 ms/call** over two runs.
-
-Several candidates were tested independently:
-
-| Candidate | Result | Decision |
-|---|---|---|
-| 64 / 128 / 256 threads per block | differences below 1%, smaller than run-to-run variation | keep 128 |
-| fewer binary voxel searches | about 1.3% apparent gain, within variation | discard |
-| explicit read-only cache loads | SASS already uses `LDG` for the read-only buffers | no change |
-| FP32 distance calculation | changed ICP convergence and final mesh | discard |
-| reciprocal `voxel_size` | less than 1% apparent gain | discard |
-| initial `max_dist²` pruning | no measurable improvement | discard |
-| skip unnecessary FP64 square roots | clear and repeatable improvement, identical result | **keep** |
-
-The accepted version computes the squared distance first and evaluates `sqrt()` only when
-the candidate can improve the current minimum. The final strict distance comparison is kept,
-and the CPU reference path is unchanged.
-
-### Results
-
-| Metric | Accelerator II baseline | Optimized |
-|---|---:|---:|
-| `associate_kernel` | 8.53 ms/call | **5.72 ms/call** |
-| `register` | 238.30 ms/scan | **172.77 ms/scan** |
-| Total | 440.68 ms/scan | **373.06 ms/scan** |
-| Throughput | 2.27 scans/s | **2.68 scans/s** |
-| Peak RSS | 290 MiB | 291 MiB |
-
-The kernel is **1.49× faster** (32.9% less time), registration is 27.5% faster and
-end-to-end scan time decreases by 15.3%. Throughput increases by 18.1%.
-
-The 300-scan baseline and optimized runs both produce:
-
-- 9,263 ICP iterations;
-- 11,864,440 correspondences;
-- final mesh MD5 `1ebf710cb8e25d2ae86fc91531352bda`.
-
-Raw profiling evidence is stored in `results/gpu_opt_raw/`. The code change is isolated in
-`gpu/associate_one.h`.
-
-### Reproduce the final application profile
-
-Use the normal GPU build described above, then run Accelerator II with the profiler enabled:
-
-```bash
-mkdir -p results/gpu-opt-final
-
-KISS_USE_GPU=1 \
-KISS_GPU_LOOP=1 \
-KISS_PROFILE_OUT=results/gpu-opt-final/optimized/kiss_profile.csv \
-tools/run_profile.sh \
-  --label optimized \
-  --out-dir results/gpu-opt-final \
-  --bin build-gpu/recon \
-  --scans data/ncd_sample/scans \
-  --mesh-repeats 101 \
-  --icp-voxel 1.0
-```
-
-`--mesh-repeats 101` keeps more than 100 samples for mesh extraction; the 300-scan input
-already provides 300 samples for every per-scan stage.
-
-For direct CUDA profiling on the Jetson Nano, `nvprof` needs elevated profiling permission
-on this board:
-
-```bash
-sudo env HOME="$HOME" KISS_USE_GPU=1 KISS_GPU_LOOP=1 \
-  /usr/local/cuda-10/bin/nvprof --print-gpu-summary \
-  ./build-gpu/recon \
-  --scans data/ncd_sample/scans \
-  --out /tmp/gpu_opt.ply \
-  --icp-voxel 1.0 \
-  --max-scans 20
-```
-
-### Remaining bottleneck
-
-The final `associate_kernel` hardware profile gives approximately 51% achieved occupancy,
-94.8% branch efficiency, 0.55 IPC, 99.95% SM efficiency and only **19.9% global-memory
-load efficiency**. The GPU is therefore active, but the nearest-neighbour search still
-generates irregular global-memory accesses.
-
-A future registration optimization should redesign the voxel-map lookup for GPU memory
-access rather than continue tuning block size or arithmetic. Another useful experiment is
-to combine Accelerator II with `--pipeline full` so registration can overlap TSDF
-integration. Moving the remaining 6×6 solve and convergence control to the GPU is not
-expected to help because their measured cost is negligible. TSDF acceleration would require
-a different GPU/FPGA data structure and a reconstruction-quality validation criterion
-instead of the exact mesh-hash criterion used here.
-
-## Usage of AI
-
-Note on the use of AI tools
-
-AI tools are used as support to understand concepts, generate ideas, and improve the writing of the documentation. Implementation, validation, and results are the student's responsibility, who assumes responsibility for any use beyond, or not described in, the above.
-
-The shared conversation links are attached as evidence.
-
-Gerson: https://claude.ai/share/be045057-e15d-462e-9e98-40855a3e21fa
-
-Nicole: https://chatgpt.com/share/6ab9b72b-0e5c-83e8-983b-1d71080f1d52
-
-Keilin: https://chatgpt.com/share/6abbee3d-ba9c-83e8-bdcb-177f0710a5cb
-
-Gonzalo: https://chatgpt.com/share/6abc539e-4118-83e8-bd86-a0ebd38bcdda
-
-GPU Accelerator I and II used this chats: https://claude.ai/share/09267f5c-c3d9-4bcd-8fd8-bf36aa900a28 and https://chatgpt.com/share/6b03928c-ae64-83e8-a4fa-660b579dbb0b
-This chats were used by everyone to work on the codes.
-
-
-## References
-
-- I. Vizzo, T. Guadagnino, B. Mersch, L. Wiesmann, J. Behley, and C. Stachniss,
-  "KISS-ICP: In Defense of Point-to-Point ICP – Simple, Accurate, and Robust
-  Registration If Done the Right Way," *IEEE Robotics and Automation Letters*,
-  vol. 8, no. 2, pp. 1029–1036, 2023.
-- I. Vizzo, T. Guadagnino, J. Behley, and C. Stachniss, "VDBFusion: Flexible and
-  Efficient TSDF Integration of Range Sensor Data," *Sensors*, vol. 22, no. 3,
-  p. 1296, 2022.
-- M. Ramezani, Y. Wang, M. Camurri, D. Wisth, M. Mattamala, and M. Fallon,
-  "The Newer College Dataset: Handheld LiDAR, Inertial and Vision with Ground
-  Truth," in *Proc. IEEE/RSJ IROS*, 2020. Licensed under CC BY-NC-SA 4.0.
-
-## Authors
-
-Gonzalo Alpízar Salas, Gerson Adrián Cordero Zúñiga, Nicole Irina Corrales
-Rodríguez, Keilin Loáisiga Téllez — Escuela de Ingeniería Electrónica, ITCR.
+#### README.md
+
+You are reading it right now.
+
+#### picorv32.v
+
+This Verilog file contains the following Verilog modules:
+
+| Module                   | Description                                                           |
+| ------------------------ | --------------------------------------------------------------------- |
+| `picorv32`               | The PicoRV32 CPU                                                      |
+| `picorv32_axi`           | The version of the CPU with AXI4-Lite interface                       |
+| `picorv32_axi_adapter`   | Adapter from PicoRV32 Memory Interface to AXI4-Lite                   |
+| `picorv32_wb`            | The version of the CPU with Wishbone Master interface                 |
+| `picorv32_pcpi_mul`      | A PCPI core that implements the `MUL[H[SU\|U]]` instructions          |
+| `picorv32_pcpi_fast_mul` | A version of `picorv32_pcpi_fast_mul` using a single cycle multiplier |
+| `picorv32_pcpi_div`      | A PCPI core that implements the `DIV[U]/REM[U]` instructions          |
+
+Simply copy this file into your project.
+
+#### Makefile and testbenches
+
+A basic test environment. Run `make test` to run the standard test bench (`testbench.v`)
+in the standard configurations. There are other test benches and configurations. See
+the `test_*` make target in the Makefile for details.
+
+Run `make test_ez` to run `testbench_ez.v`, a very simple test bench that does
+not require an external firmware .hex file. This can be useful in environments
+where the RISC-V compiler toolchain is not available.
+
+*Note: The test bench is using Icarus Verilog. However, Icarus Verilog 0.9.7
+(the latest release at the time of writing) has a few bugs that prevent the
+test bench from running. Upgrade to the latest github master of Icarus Verilog
+to run the test bench.*
+
+#### firmware/
+
+A simple test firmware. This runs the basic tests from `tests/`, some C code, tests IRQ
+handling and the multiply PCPI core.
+
+All the code in `firmware/` is in the public domain. Simply copy whatever you can use.
+
+#### tests/
+
+Simple instruction-level tests from [riscv-tests](https://github.com/riscv/riscv-tests).
+
+#### dhrystone/
+
+Another simple test firmware that runs the Dhrystone benchmark.
+
+#### picosoc/
+
+A simple example SoC using PicoRV32 that can execute code directly from a
+memory mapped SPI flash.
+
+#### scripts/
+
+Various scripts and examples for different (synthesis) tools and hardware architectures.
+
+
+Verilog Module Parameters
+-------------------------
+
+The following Verilog module parameters can be used to configure the PicoRV32
+core.
+
+#### ENABLE_COUNTERS (default = 1)
+
+This parameter enables support for the `RDCYCLE[H]`, `RDTIME[H]`, and
+`RDINSTRET[H]` instructions. This instructions will cause a hardware
+trap (like any other unsupported instruction) if `ENABLE_COUNTERS` is set to zero.
+
+*Note: Strictly speaking the `RDCYCLE[H]`, `RDTIME[H]`, and `RDINSTRET[H]`
+instructions are not optional for an RV32I core. But chances are they are not
+going to be missed after the application code has been debugged and profiled.
+This instructions are optional for an RV32E core.*
+
+#### ENABLE_COUNTERS64 (default = 1)
+
+This parameter enables support for the `RDCYCLEH`, `RDTIMEH`, and `RDINSTRETH`
+instructions. If this parameter is set to 0, and `ENABLE_COUNTERS` is set to 1,
+then only the `RDCYCLE`, `RDTIME`, and `RDINSTRET` instructions are available.
+
+#### ENABLE_REGS_16_31 (default = 1)
+
+This parameter enables support for registers the `x16`..`x31`. The RV32E ISA
+excludes this registers. However, the RV32E ISA spec requires a hardware trap
+for when code tries to access this registers. This is not implemented in PicoRV32.
+
+#### ENABLE_REGS_DUALPORT (default = 1)
+
+The register file can be implemented with two or one read ports. A dual ported
+register file improves performance a bit, but can also increase the size of
+the core.
+
+#### LATCHED_MEM_RDATA (default = 0)
+
+Set this to 1 if the `mem_rdata` is kept stable by the external circuit after a
+transaction. In the default configuration the PicoRV32 core only expects the
+`mem_rdata` input to be valid in the cycle with `mem_valid && mem_ready` and
+latches the value internally.
+
+This parameter is only available for the `picorv32` core. In the
+`picorv32_axi` and `picorv32_wb` core this is implicitly set to 0.
+
+#### TWO_STAGE_SHIFT (default = 1)
+
+By default shift operations are performed in two stages: first shifts in units
+of 4 bits and then shifts in units of 1 bit. This speeds up shift operations,
+but adds additional hardware. Set this parameter to 0 to disable the two-stage
+shift to further reduce the size of the core.
+
+#### BARREL_SHIFTER (default = 0)
+
+By default shift operations are performed by successively shifting by a
+small amount (see `TWO_STAGE_SHIFT` above). With this option set, a barrel
+shifter is used instead.
+
+#### TWO_CYCLE_COMPARE (default = 0)
+
+This relaxes the longest data path a bit by adding an additional FF stage
+at the cost of adding an additional clock cycle delay to the conditional
+branch instructions.
+
+*Note: Enabling this parameter will be most effective when retiming (aka
+"register balancing") is enabled in the synthesis flow.*
+
+#### TWO_CYCLE_ALU (default = 0)
+
+This adds an additional FF stage in the ALU data path, improving timing
+at the cost of an additional clock cycle for all instructions that use
+the ALU.
+
+*Note: Enabling this parameter will be most effective when retiming (aka
+"register balancing") is enabled in the synthesis flow.*
+
+#### COMPRESSED_ISA (default = 0)
+
+This enables support for the RISC-V Compressed Instruction Set.
+
+#### CATCH_MISALIGN (default = 1)
+
+Set this to 0 to disable the circuitry for catching misaligned memory
+accesses.
+
+#### CATCH_ILLINSN (default = 1)
+
+Set this to 0 to disable the circuitry for catching illegal instructions.
+
+The core will still trap on `EBREAK` instructions with this option
+set to 0. With IRQs enabled, an `EBREAK` normally triggers an IRQ 1. With
+this option set to 0, an `EBREAK` will trap the processor without
+triggering an interrupt.
+
+#### ENABLE_PCPI (default = 0)
+
+Set this to 1 to enable the _external_ Pico Co-Processor Interface (PCPI).
+The external interface is not required for the internal PCPI cores, such as
+`picorv32_pcpi_mul`.
+
+#### ENABLE_MUL (default = 0)
+
+This parameter internally enables PCPI and instantiates the `picorv32_pcpi_mul`
+core that implements the `MUL[H[SU|U]]` instructions. The external PCPI
+interface only becomes functional when ENABLE_PCPI is set as well.
+
+#### ENABLE_FAST_MUL (default = 0)
+
+This parameter internally enables PCPI and instantiates the `picorv32_pcpi_fast_mul`
+core that implements the `MUL[H[SU|U]]` instructions. The external PCPI
+interface only becomes functional when ENABLE_PCPI is set as well.
+
+If both ENABLE_MUL and ENABLE_FAST_MUL are set then the ENABLE_MUL setting
+will be ignored and the fast multiplier core will be instantiated.
+
+#### ENABLE_DIV (default = 0)
+
+This parameter internally enables PCPI and instantiates the `picorv32_pcpi_div`
+core that implements the `DIV[U]/REM[U]` instructions. The external PCPI
+interface only becomes functional when ENABLE_PCPI is set as well.
+
+#### ENABLE_IRQ (default = 0)
+
+Set this to 1 to enable IRQs. (see "Custom Instructions for IRQ Handling" below
+for a discussion of IRQs)
+
+#### ENABLE_IRQ_QREGS (default = 1)
+
+Set this to 0 to disable support for the `getq` and `setq` instructions. Without
+the q-registers, the irq return address will be stored in x3 (gp) and the IRQ
+bitmask in x4 (tp), the global pointer and thread pointer registers according
+to the RISC-V ABI.  Code generated from ordinary C code will not interact with
+those registers.
+
+Support for q-registers is always disabled when ENABLE_IRQ is set to 0.
+
+#### ENABLE_IRQ_TIMER (default = 1)
+
+Set this to 0 to disable support for the `timer` instruction.
+
+Support for the timer is always disabled when ENABLE_IRQ is set to 0.
+
+#### ENABLE_TRACE (default = 0)
+
+Produce an execution trace using the `trace_valid` and `trace_data` output ports.
+For a demonstration of this feature run `make test_vcd` to create a trace file
+and then run `python3 showtrace.py testbench.trace firmware/firmware.elf` to decode
+it.
+
+#### REGS_INIT_ZERO (default = 0)
+
+Set this to 1 to initialize all registers to zero (using a Verilog `initial` block).
+This can be useful for simulation or formal verification.
+
+#### MASKED_IRQ (default = 32'h 0000_0000)
+
+A 1 bit in this bitmask corresponds to a permanently disabled IRQ.
+
+#### LATCHED_IRQ (default = 32'h ffff_ffff)
+
+A 1 bit in this bitmask indicates that the corresponding IRQ is "latched", i.e.
+when the IRQ line is high for only one cycle, the interrupt will be marked as
+pending and stay pending until the interrupt handler is called (aka "pulse
+interrupts" or "edge-triggered interrupts").
+
+Set a bit in this bitmask to 0 to convert an interrupt line to operate
+as "level sensitive" interrupt.
+
+#### PROGADDR_RESET (default = 32'h 0000_0000)
+
+The start address of the program.
+
+#### PROGADDR_IRQ (default = 32'h 0000_0010)
+
+The start address of the interrupt handler.
+
+#### STACKADDR (default = 32'h ffff_ffff)
+
+When this parameter has a value different from 0xffffffff, then register `x2` (the
+stack pointer) is initialized to this value on reset. (All other registers remain
+uninitialized.) Note that the RISC-V calling convention requires the stack pointer
+to be aligned on 16 bytes boundaries (4 bytes for the RV32I soft float calling
+convention).
+
+
+Cycles per Instruction Performance
+----------------------------------
+
+*A short reminder: This core is optimized for size and f<sub>max</sub>, not performance.*
+
+Unless stated otherwise, the following numbers apply to a PicoRV32 with
+ENABLE_REGS_DUALPORT active and connected to a memory that can accommodate
+requests within one clock cycle.
+
+The average Cycles per Instruction (CPI) is approximately 4, depending on the mix of
+instructions in the code. The CPI numbers for the individual instructions can
+be found in the table below. The column "CPI (SP)" contains the CPI numbers for
+a core built without ENABLE_REGS_DUALPORT.
+
+| Instruction          |  CPI | CPI (SP) |
+| ---------------------| ----:| --------:|
+| direct jump (jal)    |    3 |        3 |
+| ALU reg + immediate  |    3 |        3 |
+| ALU reg + reg        |    3 |        4 |
+| branch (not taken)   |    3 |        4 |
+| memory load          |    5 |        5 |
+| memory store         |    5 |        6 |
+| branch (taken)       |    5 |        6 |
+| indirect jump (jalr) |    6 |        6 |
+| shift operations     | 4-14 |     4-15 |
+
+When `ENABLE_MUL` is activated, then a `MUL` instruction will execute
+in 40 cycles and a `MULH[SU|U]` instruction will execute in 72 cycles.
+
+When `ENABLE_DIV` is activated, then a `DIV[U]/REM[U]` instruction will
+execute in 40 cycles.
+
+When `BARREL_SHIFTER` is activated, a shift operation takes as long as
+any other ALU operation.
+
+The following dhrystone benchmark results are for a core with enabled
+`ENABLE_FAST_MUL`, `ENABLE_DIV`, and `BARREL_SHIFTER` options.
+
+Dhrystone benchmark results: 0.516 DMIPS/MHz (908 Dhrystones/Second/MHz)
+
+For the Dhrystone benchmark the average CPI is 4.100.
+
+Without using the look-ahead memory interface (usually required for max
+clock speed), this results drop to 0.305 DMIPS/MHz and 5.232 CPI.
+
+
+PicoRV32 Native Memory Interface
+--------------------------------
+
+The native memory interface of PicoRV32 is a simple valid-ready interface
+that can run one memory transfer at a time:
+
+    output        mem_valid
+    output        mem_instr
+    input         mem_ready
+
+    output [31:0] mem_addr
+    output [31:0] mem_wdata
+    output [ 3:0] mem_wstrb
+    input  [31:0] mem_rdata
+
+The core initiates a memory transfer by asserting `mem_valid`. The valid
+signal stays high until the peer asserts `mem_ready`. All core outputs
+are stable over the `mem_valid` period. If the memory transfer is an
+instruction fetch, the core asserts `mem_instr`.
+
+#### Read Transfer
+
+In a read transfer `mem_wstrb` has the value 0 and `mem_wdata` is unused.
+
+The memory reads the address `mem_addr` and makes the read value available on
+`mem_rdata` in the cycle `mem_ready` is high.
+
+There is no need for an external wait cycle. The memory read can be implemented
+asynchronously with `mem_ready` going high in the same cycle as `mem_valid`, or
+`mem_ready` being tied to constant 1.
+
+#### Write Transfer
+
+In a write transfer `mem_wstrb` is not 0 and `mem_rdata` is unused. The memory
+write the data at `mem_wdata` to the address `mem_addr` and acknowledges the
+transfer by asserting `mem_ready`.
+
+The 4 bits of `mem_wstrb` are write enables for the four bytes in the addressed
+word. Only the 8 values `0000`, `1111`, `1100`, `0011`, `1000`, `0100`, `0010`,
+and `0001` are possible, i.e. no write, write 32 bits, write upper 16 bits,
+write lower 16, or write a single byte respectively.
+
+There is no need for an external wait cycle. The memory can acknowledge the
+write immediately  with `mem_ready` going high in the same cycle as
+`mem_valid`, or `mem_ready` being tied to constant 1.
+
+#### Look-Ahead Interface
+
+The PicoRV32 core also provides a "Look-Ahead Memory Interface" that provides
+all information about the next memory transfer one clock cycle earlier than the
+normal interface.
+
+    output        mem_la_read
+    output        mem_la_write
+    output [31:0] mem_la_addr
+    output [31:0] mem_la_wdata
+    output [ 3:0] mem_la_wstrb
+
+In the clock cycle before `mem_valid` goes high, this interface will output a
+pulse on `mem_la_read` or `mem_la_write` to indicate the start of a read or
+write transaction in the next clock cycle.
+
+*Note: The signals `mem_la_read`, `mem_la_write`, and `mem_la_addr` are driven
+by combinatorial circuits within the PicoRV32 core. It might be harder to
+achieve timing closure with the look-ahead interface than with the normal
+memory interface described above.*
+
+
+Pico Co-Processor Interface (PCPI)
+----------------------------------
+
+The Pico Co-Processor Interface (PCPI) can be used to implement non-branching
+instructions in external cores:
+
+    output        pcpi_valid
+    output [31:0] pcpi_insn
+    output [31:0] pcpi_rs1
+    output [31:0] pcpi_rs2
+    input         pcpi_wr
+    input  [31:0] pcpi_rd
+    input         pcpi_wait
+    input         pcpi_ready
+
+When an unsupported instruction is encountered and the PCPI feature is
+activated (see ENABLE_PCPI above), then `pcpi_valid` is asserted, the
+instruction word itself is output on `pcpi_insn`, the `rs1` and `rs2`
+fields are decoded and the values in those registers are output
+on `pcpi_rs1` and `pcpi_rs2`.
+
+An external PCPI core can then decode the instruction, execute it, and assert
+`pcpi_ready` when execution of the instruction is finished. Optionally a
+result value can be written to `pcpi_rd` and `pcpi_wr` asserted. The
+PicoRV32 core will then decode the `rd` field of the instruction and
+write the value from `pcpi_rd` to the respective register.
+
+When no external PCPI core acknowledges the instruction within 16 clock
+cycles, then an illegal instruction exception is raised and the respective
+interrupt handler is called. A PCPI core that needs more than a couple of
+cycles to execute an instruction, should assert `pcpi_wait` as soon as
+the instruction has been decoded successfully and keep it asserted until
+it asserts `pcpi_ready`. This will prevent the PicoRV32 core from raising
+an illegal instruction exception.
+
+
+Custom Instructions for IRQ Handling
+------------------------------------
+
+*Note: The IRQ handling features in PicoRV32 do not follow the RISC-V
+Privileged ISA specification. Instead a small set of very simple custom
+instructions is used to implement IRQ handling with minimal hardware
+overhead.*
+
+The following custom instructions are only supported when IRQs are enabled
+via the `ENABLE_IRQ` parameter (see above).
+
+The PicoRV32 core has a built-in interrupt controller with 32 interrupt inputs. An
+interrupt can be triggered by asserting the corresponding bit in the `irq`
+input of the core.
+
+When the interrupt handler is started, the `eoi` End Of Interrupt (EOI) signals
+for the handled interrupts go high. The `eoi` signals go low again when the
+interrupt handler returns.
+
+The IRQs 0-2 can be triggered internally by the following built-in interrupt sources:
+
+| IRQ | Interrupt Source                    |
+| ---:| ------------------------------------|
+|   0 | Timer Interrupt                     |
+|   1 | EBREAK/ECALL or Illegal Instruction |
+|   2 | BUS Error (Unalign Memory Access)   |
+
+This interrupts can also be triggered by external sources, such as co-processors
+connected via PCPI.
+
+The core has 4 additional 32-bit registers `q0 .. q3` that are used for IRQ
+handling. When the IRQ handler is called, the register `q0` contains the return
+address and `q1` contains a bitmask of all IRQs to be handled. This means one
+call to the interrupt handler needs to service more than one IRQ when more than
+one bit is set in `q1`.
+
+When support for compressed instructions is enabled, then the LSB of q0 is set
+when the interrupted instruction is a compressed instruction. This can be used if
+the IRQ handler wants to decode the interrupted instruction.
+
+Registers `q2` and `q3` are uninitialized and can be used as temporary storage
+when saving/restoring register values in the IRQ handler.
+
+All of the following instructions are encoded under the `custom0` opcode. The f3
+and rs2 fields are ignored in all this instructions.
+
+See [firmware/custom_ops.S](firmware/custom_ops.S) for GNU assembler macros that
+implement mnemonics for this instructions.
+
+See [firmware/start.S](firmware/start.S) for an example implementation of an
+interrupt handler assembler wrapper, and [firmware/irq.c](firmware/irq.c) for
+the actual interrupt handler.
+
+#### getq rd, qs
+
+This instruction copies the value from a q-register to a general-purpose
+register.
+
+    0000000 ----- 000XX --- XXXXX 0001011
+    f7      rs2   qs    f3  rd    opcode
+
+Example:
+
+    getq x5, q2
+
+#### setq qd, rs
+
+This instruction copies the value from a general-purpose register to a
+q-register.
+
+    0000001 ----- XXXXX --- 000XX 0001011
+    f7      rs2   rs    f3  qd    opcode
+
+Example:
+
+    setq q2, x5
+
+#### retirq
+
+Return from interrupt. This instruction copies the value from `q0`
+to the program counter and re-enables interrupts.
+
+    0000010 ----- 00000 --- 00000 0001011
+    f7      rs2   rs    f3  rd    opcode
+
+Example:
+
+    retirq
+
+#### maskirq
+
+The "IRQ Mask" register contains a bitmask of masked (disabled) interrupts.
+This instruction writes a new value to the irq mask register and reads the old
+value.
+
+    0000011 ----- XXXXX --- XXXXX 0001011
+    f7      rs2   rs    f3  rd    opcode
+
+Example:
+
+    maskirq x1, x2
+
+The processor starts with all interrupts disabled.
+
+An illegal instruction or bus error while the illegal instruction or bus error
+interrupt is disabled will cause the processor to halt.
+
+#### waitirq
+
+Pause execution until an interrupt becomes pending. The bitmask of pending IRQs
+is written to `rd`.
+
+    0000100 ----- 00000 --- XXXXX 0001011
+    f7      rs2   rs    f3  rd    opcode
+
+Example:
+
+    waitirq x1
+
+#### timer
+
+Reset the timer counter to a new value. The counter counts down clock cycles and
+triggers the timer interrupt when transitioning from 1 to 0. Setting the
+counter to zero disables the timer. The old value of the counter is written to
+`rd`.
+
+    0000101 ----- XXXXX --- XXXXX 0001011
+    f7      rs2   rs    f3  rd    opcode
+
+Example:
+
+    timer x1, x2
+
+
+Building a pure RV32I Toolchain
+-------------------------------
+
+TL;DR: Run the following commands to build the complete toolchain:
+
+    make download-tools
+    make -j$(nproc) build-tools
+
+The default settings in the [riscv-tools](https://github.com/riscv/riscv-tools) build
+scripts will build a compiler, assembler and linker that can target any RISC-V ISA,
+but the libraries are built for RV32G and RV64G targets. Follow the instructions
+below to build a complete toolchain (including libraries) that target a pure RV32I
+CPU.
+
+The following commands will build the RISC-V GNU toolchain and libraries for a
+pure RV32I target, and install it in `/opt/riscv32i`:
+
+    # Ubuntu packages needed:
+    sudo apt-get install autoconf automake autotools-dev curl libmpc-dev \
+            libmpfr-dev libgmp-dev gawk build-essential bison flex texinfo \
+	    gperf libtool patchutils bc zlib1g-dev git libexpat1-dev
+
+    sudo mkdir /opt/riscv32i
+    sudo chown $USER /opt/riscv32i
+
+    git clone https://github.com/riscv/riscv-gnu-toolchain riscv-gnu-toolchain-rv32i
+    cd riscv-gnu-toolchain-rv32i
+    git checkout 411d134
+    git submodule update --init --recursive
+
+    mkdir build; cd build
+    ../configure --with-arch=rv32i --prefix=/opt/riscv32i
+    make -j$(nproc)
+
+The commands will all be named using the prefix `riscv32-unknown-elf-`, which
+makes it easy to install them side-by-side with the regular riscv-tools (those
+are using the name prefix `riscv64-unknown-elf-` by default).
+
+Alternatively you can simply use one of the following make targets from PicoRV32's
+Makefile to build a `RV32I[M][C]` toolchain. You still need to install all
+prerequisites, as described above. Then run any of the following commands in the
+PicoRV32 source directory:
+
+| Command                                  | Install Directory  | ISA       |
+|:---------------------------------------- |:------------------ |:--------  |
+| `make -j$(nproc) build-riscv32i-tools`   | `/opt/riscv32i/`   | `RV32I`   |
+| `make -j$(nproc) build-riscv32ic-tools`  | `/opt/riscv32ic/`  | `RV32IC`  |
+| `make -j$(nproc) build-riscv32im-tools`  | `/opt/riscv32im/`  | `RV32IM`  |
+| `make -j$(nproc) build-riscv32imc-tools` | `/opt/riscv32imc/` | `RV32IMC` |
+
+Or simply run `make -j$(nproc) build-tools` to build and install all four tool chains.
+
+By default calling any of those make targets will (re-)download the toolchain
+sources. Run `make download-tools` to download the sources to `/var/cache/distfiles/`
+once in advance.
+
+*Note: These instructions are for git rev 411d134 (2018-02-14) of riscv-gnu-toolchain.*
+
+
+Linking binaries with newlib for PicoRV32
+-----------------------------------------
+
+The tool chains (see last section for install instructions) come with a version of
+the newlib C standard library.
+
+Use the linker script [firmware/riscv.ld](firmware/riscv.ld) for linking binaries
+against the newlib library. Using this linker script will create a binary that
+has its entry point at 0x10000. (The default linker script does not have a static
+entry point, thus a proper ELF loader would be needed that can determine the
+entry point at runtime while loading the program.)
+
+Newlib comes with a few syscall stubs. You need to provide your own implementation
+of those syscalls and link your program with this implementation, overwriting the
+default stubs from newlib. See `syscalls.c` in [scripts/cxxdemo/](scripts/cxxdemo/)
+for an example of how to do that.
+
+
+Evaluation: Timing and Utilization on Xilinx 7-Series FPGAs
+-----------------------------------------------------------
+
+The following evaluations have been performed with Vivado 2017.3.
+
+#### Timing on Xilinx 7-Series FPGAs
+
+The `picorv32_axi` module with enabled `TWO_CYCLE_ALU` has been placed and
+routed for Xilinx Artix-7T, Kintex-7T, Virtex-7T, Kintex UltraScale, and Virtex
+UltraScale devices in all speed grades. A binary search is used to find the
+shortest clock period for which the design meets timing.
+
+See `make table.txt` in [scripts/vivado/](scripts/vivado/).
+
+| Device                    | Device               | Speedgrade | Clock Period (Freq.) |
+|:------------------------- |:---------------------|:----------:| --------------------:|
+| Xilinx Kintex-7T          | xc7k70t-fbg676-2     | -2         |     2.4 ns (416 MHz) |
+| Xilinx Kintex-7T          | xc7k70t-fbg676-3     | -3         |     2.2 ns (454 MHz) |
+| Xilinx Virtex-7T          | xc7v585t-ffg1761-2   | -2         |     2.3 ns (434 MHz) |
+| Xilinx Virtex-7T          | xc7v585t-ffg1761-3   | -3         |     2.2 ns (454 MHz) |
+| Xilinx Kintex UltraScale  | xcku035-fbva676-2-e  | -2         |     2.0 ns (500 MHz) |
+| Xilinx Kintex UltraScale  | xcku035-fbva676-3-e  | -3         |     1.8 ns (555 MHz) |
+| Xilinx Virtex UltraScale  | xcvu065-ffvc1517-2-e | -2         |     2.1 ns (476 MHz) |
+| Xilinx Virtex UltraScale  | xcvu065-ffvc1517-3-e | -3         |     2.0 ns (500 MHz) |
+| Xilinx Kintex UltraScale+ | xcku3p-ffva676-2-e   | -2         |     1.4 ns (714 MHz) |
+| Xilinx Kintex UltraScale+ | xcku3p-ffva676-3-e   | -3         |     1.3 ns (769 MHz) |
+| Xilinx Virtex UltraScale+ | xcvu3p-ffvc1517-2-e  | -2         |     1.5 ns (666 MHz) |
+| Xilinx Virtex UltraScale+ | xcvu3p-ffvc1517-3-e  | -3         |     1.4 ns (714 MHz) |
+
+#### Utilization on Xilinx 7-Series FPGAs
+
+The following table lists the resource utilization in area-optimized synthesis
+for the following three cores:
+
+- **PicoRV32 (small):** The `picorv32` module without counter instructions,
+  without two-stage shifts, with externally latched `mem_rdata`, and without
+  catching of misaligned memory accesses and illegal instructions.
+
+- **PicoRV32 (regular):** The `picorv32` module in its default configuration.
+
+- **PicoRV32 (large):** The `picorv32` module with enabled PCPI, IRQ, MUL,
+  DIV, BARREL_SHIFTER, and COMPRESSED_ISA features.
+
+See `make area` in [scripts/vivado/](scripts/vivado/).
+
+| Core Variant       | Slice LUTs | LUTs as Memory | Slice Registers |
+|:------------------ | ----------:| --------------:| ---------------:|
+| PicoRV32 (small)   |        761 |             48 |             442 |
+| PicoRV32 (regular) |        917 |             48 |             583 |
+| PicoRV32 (large)   |       2019 |             88 |            1085 |
