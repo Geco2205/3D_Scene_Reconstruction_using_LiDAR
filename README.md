@@ -9,11 +9,13 @@ It turns a sequence of LiDAR scans into a 3D triangle mesh of the environment.
 ```
 
 
-This repository holds the CPU baseline of the project and the first accelerator
-prototype: the nearest-neighbour search of the registration (`data_association` in
-KISS-ICP) runs on the GPU of an NVIDIA Jetson Nano, written in CUDA (see
-[GPU accelerator](#gpu-accelerator-accelerator-i)). Later stages will optimize the
-accelerator and may use a second one (FPGA, AMD Kria KV260, HLS).
+This repository holds the CPU baseline of the project and its GPU acceleration on an
+NVIDIA Jetson Nano, written in CUDA: Accelerator I offloads the nearest-neighbour search
+of the registration (`data_association` in KISS-ICP), Accelerator II runs the whole ICP
+loop on the GPU, and a profiling-driven optimization speeds up its search kernel. Every
+GPU version reproduces the CPU output exactly (same ICP iterations, correspondences and
+mesh hash). The TSDF integration stays on the CPU and no FPGA stage was implemented; see
+[Heterogeneous analysis](#heterogeneous-analysis) for why.
 
 ## Youtube Video
 
@@ -183,6 +185,8 @@ Environment variables:
 | Variable | Description |
 |---|---|
 | `KISS_USE_GPU=1` | Run the data association on the GPU (needs a build with `-DRECON_GPU=ON`). Without it the CPU path runs |
+| `KISS_GPU_LOOP=1` | With `KISS_USE_GPU=1`, run the whole ICP loop on the GPU (Accelerator II) |
+| `KISS_GPU_CHECK=1` | With `KISS_GPU_LOOP=1`, also compute every iteration on the CPU and compare (validation only) |
 | `KISS_PROFILE_OUT=<file>` | Write the timers and counters of KISS-ICP to a CSV file when the program ends |
  
 The timer table of KISS-ICP is printed to `stderr` at the end of every run.
@@ -372,7 +376,7 @@ Thread affinity was not applied because the profiling did not show evidence that
  
 `-ffast-math` and `-Ofast` were discarded because, as the course notes warn, they can change numerical results and the handling of special cases such as NaN and infinity, which the reader relies on to drop invalid points. PGO was not applied because of the extra cost of generating a representative profile and rebuilding, prioritizing more direct and reproducible optimizations for this prototype.
  
-KISS-ICP and VDBFusion were not modified with manual SIMD intrinsics. The stage-level profiling did not show which internal loops would justify them, and the course material recommends trying autovectorization, checking the compiler reports and measuring before resorting to intrinsics. The finer timers added later inside KISS-ICP showed that `data_association` is the hotspot (92.6 % of the registration and 60.5 % of the scan on the Jetson Nano). Instead of vectorizing it on the CPU, it was offloaded to the GPU (see [GPU accelerator](#gpu-accelerator-accelerator-i)); manual SIMD on the CPU path of `data_association` was not tried. TSDF integration is left for the next accelerator prototypes. The SoA layout was not extended past the filter because both libraries take `Eigen::Vector3d` arrays in their API; the GPU path has to flatten the map and the scan into plain arrays, which costs about 7 ms per scan on the Jetson Nano. Mesh extraction was not parallelized because it runs once per sequence and does not affect throughput per scan.
+KISS-ICP and VDBFusion were not modified with manual SIMD intrinsics. The stage-level profiling did not show which internal loops would justify them, and the course material recommends trying autovectorization, checking the compiler reports and measuring before resorting to intrinsics. The finer timers added later inside KISS-ICP showed that `data_association` is the hotspot (92.6 % of the registration and 60.5 % of the scan on the Jetson Nano). Instead of vectorizing it on the CPU, it was offloaded to the GPU (see [GPU accelerator](#gpu-accelerator-accelerator-i)); manual SIMD on the CPU path of `data_association` was not tried. TSDF integration was kept on the CPU (see [Why the TSDF integration is not offloaded](#why-the-tsdf-integration-is-not-offloaded)). The SoA layout was not extended past the filter because both libraries take `Eigen::Vector3d` arrays in their API; the GPU path has to flatten the map and the scan into plain arrays, which costs about 7 ms per scan on the Jetson Nano. Mesh extraction was not parallelized because it runs once per sequence and does not affect throughput per scan.
 
 ## Expected results
  
@@ -508,7 +512,7 @@ nohup nice -n 19 cmake --build build-gpu -j1 > build-gpu.log 2>&1 < /dev/null &
 `-j1` because the Jetson Nano has 2 GB of RAM. Extra CMake options: `RECON_NVCC`
 (default `/usr/local/cuda/bin/nvcc`), `RECON_CUDA_ARCH` (`sm_53`),
 `RECON_CUDA_HOST_COMPILER` (`/usr/bin/g++`) and `RECON_CUDA_LIBDIR`
-(`/usr/local/cuda/lib64`). On the shared course board the project is built with the
+(`/usr/local/cuda/lib64`). On the course board the project is built with the
 conda GCC 12 toolchain; pass the same compiler and prefix flags as for the CPU build
 and add `-DRECON_GPU=ON`.
  
@@ -545,7 +549,7 @@ KISS_USE_GPU=1 tools/run_profile.sh --label jetson-gpu --scans data/ncd_sample/s
  
 Measured on the Jetson Nano 2 GB (2 Cortex-A57 cores, 5 W power mode, GPU limited to
 614.4 MHz), 300 scans, `--icp-voxel 1.0`, `--pipeline off`. Four runs in alternating order
-(CPU, GPU, CPU, GPU) on the shared board. The CPU reference is the second CPU run: in the
+(CPU, GPU, CPU, GPU). The CPU reference is the second CPU run: in the
 first one the `read` stage was slow because the files were not in the disk cache yet.
  
 **Same result as the CPU**
@@ -613,9 +617,9 @@ Sources: `results/jetson-gpu/` (`full_cpu_*.csv`, `full_gpu_*.csv` and the match
 - **The GPU clock is limited to 614.4 MHz** (`max_freq`, 5 W mode; the hardware allows up
   to 921.6 MHz). It also ramps up in steps when it receives load (about 2 s from 76.8 to
   614.4 MHz), so isolated measurements need a warm-up of a few seconds.
-- One dataset, one board, two runs per mode, and a shared board with other users.
-  `--pipeline off` was used in all GPU measurements; `prefetch` and `full` were not
-  measured with the GPU.
+- One dataset, one board and two runs per mode. `--pipeline off` was used in all
+  Accelerator I measurements; the combination with the task pipeline is measured in
+  [Heterogeneous analysis](#heterogeneous-analysis).
 - This is the baseline accelerator, no optimizations were applied.
 
 ### Parameters and constants
@@ -751,10 +755,10 @@ runs of each GPU mode agree within 0.3 %.
 | `solve_6x6` (CPU) | 0.016 ms | 0.2 % |
 
 `gpu_normal_eq` includes the association kernel, because the launch is asynchronous and the
-blocking copy of the partial sums waits for it. In an isolated benchmark the normal equations
-alone take about 0.38 ms for 1,300 points on this board, so the association kernel accounts
-for most of those 6.16 ms: about 5.8 ms per iteration, roughly 180 ms of the 237 ms of
-`register` per scan. This split is an estimate by difference, not a direct measurement.
+blocking copy of the partial sums waits for it. `nvprof` later measured the kernels
+directly (see [Accelerator II optimization](#accelerator-ii-optimization-association-kernel)):
+the association kernel takes 8.53 ms per call and 94.6 % of the GPU activity, against
+0.43 ms for the normal equations and 0.035 ms for the transform.
 
 Sources: `results/jetson-gpu-loop/` (`cpu_*`, `gpu_*` and `loop_*` `.csv`, `.out` and `.err`
 files, and `mesh_md5.txt`).
@@ -769,12 +773,14 @@ files, and `mesh_md5.txt`).
 - **The loop is not bit-identical to KISS-ICP** (see above). The comparison is made with the
   counters, the mesh hash and, with `KISS_GPU_CHECK=1`, the number of correspondences per
   iteration.
-- Two runs per mode on a shared board and one dataset. `--pipeline off` in all runs.
+- Two runs per mode and one dataset. `--pipeline off` in all runs; see
+  [Heterogeneous analysis](#heterogeneous-analysis) for the pipelined runs.
 
 ### Why the TSDF integration is not offloaded
 
-The TSDF integration (about 190 ms per scan, roughly a third of the cycle) is the
-next-largest cost after the registration, but we decided not to move it to the GPU:
+The TSDF integration (about 190 ms per scan, a third of the CPU scan and about half of
+the final GPU scan) is the largest cost left after the registration, but we decided not
+to move it to the GPU:
 
 - **It would change the final result.** VDBFusion stores the TSDF and the weights in
   `openvdb::FloatGrid` (single precision). For every voxel crossed by a ray it applies
@@ -898,12 +904,165 @@ load efficiency**. The GPU is therefore active, but the nearest-neighbour search
 generates irregular global-memory accesses.
 
 A future registration optimization should redesign the voxel-map lookup for GPU memory
-access rather than continue tuning block size or arithmetic. Another useful experiment is
-to combine Accelerator II with `--pipeline full` so registration can overlap TSDF
-integration. Moving the remaining 6×6 solve and convergence control to the GPU is not
+access rather than continue tuning block size or arithmetic. Combining Accelerator II
+with `--pipeline full` was measured afterwards: the period drops to 204 ms per scan
+(4.90 scans/s) and is bounded by the TSDF integration (see
+[Heterogeneous analysis](#heterogeneous-analysis)). Moving the remaining 6×6 solve and convergence control to the GPU is not
 expected to help because their measured cost is negligible. TSDF acceleration would require
 a different GPU/FPGA data structure and a reconstruction-quality validation criterion
 instead of the exact mesh-hash criterion used here.
+
+## Heterogeneous analysis
+
+This section analyzes the final prototype (Accelerator II with the optimized
+association kernel) on the Jetson Nano in its 5 W mode: how the work scales on
+the CPU, how much of the GPU it uses, whether it is limited by compute or by
+memory, and how much time goes to transfers and control. All runs use the
+300-scan sample and produce the same 9,263 ICP iterations, 11,864,440
+correspondences and mesh MD5 `1ebf710cb8e25d2ae86fc91531352bda`.
+
+### Task pipeline and GPU combined
+
+Both optimizations were crossed with the same binary, alternating sequential
+(`--pipeline off`) and pipelined (`--pipeline full`) runs within each session,
+two runs per mode.
+
+| Jetson Nano, 300 scans | Sequential | Task pipeline |
+|---|---:|---:|
+| CPU only | 576.9 ms/scan (1.73 scans/s, 1.00×) | 479.0 ms/scan (2.09 scans/s, **1.20×**) |
+| GPU (Accelerator II, optimized) | 374.3 ms/scan (2.67 scans/s, **1.54×**) | 204.2 ms/scan (4.90 scans/s, **2.83×**) |
+
+Peak RSS: 268–269 MiB on the CPU and 290 MiB with the GPU, with or without the
+pipeline. The sequential GPU value is the second run of its session; the first
+one was slower (2.47 scans/s), as the first run of a session usually is.
+
+- On the CPU alone, the pipeline gives only 1.20× (1.48× on PC2): with two
+  active cores, the TBB threads of KISS-ICP and the integration thread compete
+  for them.
+- Together, the two optimizations give 2.83×, more than the product of the
+  separate gains (1.20 × 1.54 = 1.85). With the GPU the CPU is almost idle
+  during the registration (CPU/wall of 0.26), so the integration gets a core of
+  its own.
+- The pipelined period (204.2 ms) is within 8 % of the integration time
+  (189.6 ms): the pipeline is now bounded by the TSDF.
+
+The speed-ups in this table use the sequential CPU of the same day
+(576.9 ms/scan). The earlier tables use 565.1 ms/scan from another session:
+the output of a run is identical between sessions, but its time varies by about
+2 % (for example, a cold disk cache in the first run).
+
+### Scaling on the CPU
+
+The CPU/wall ratio of each stage (process CPU time over wall time) gives its
+effective parallelism. Read, filter, convert and integrate have a ratio of 1.00
+on every machine: they are serial. For the registration, taking the ratio as
+the speed-up `S` over one thread and solving Amdahl's law
+`S = 1 / ((1 - p) + p / N)`:
+
+| Machine | Hardware threads `N` | CPU/wall of register `S` | Parallel fraction `p` |
+|---|---:|---:|---:|
+| PC1 (i3-1115G4) | 4 | 3.45 | 0.947 |
+| PC2 (i5-1135G7) | 8 | 6.45 | 0.966 |
+| Jetson Nano (5 W) | 2 | 1.94 | 0.969 |
+
+TBB workers that spin while waiting add CPU time, so `p` is an upper bound.
+In the sequential scan on the Jetson CPU, the serial stages (integration,
+read, filter, convert and transform) take 196.6 of the 565.1 ms. Applying
+Amdahl's law to the whole scan (single-thread work of 911 ms, of which 219 ms
+is serial: those stages plus about 3 % of the registration) gives a serial
+fraction of 24 %. The model predicts about 392 ms/scan with four cores (1.44×
+over two cores) and 219 ms with infinite cores. Since the integration alone
+(186.9 ms) exceeds the 100 ms budget, more CPU cores cannot reach the sensor
+rate.
+
+### Compute utilization of the GPU
+
+- The ICP loop processes about 40,000 point queries per scan (1,306 source
+  points × 30.9 iterations, from the KISS-ICP counters), and the registration
+  produces 2.3×10⁵ correspondences/s.
+- The three ICP kernels take 99.7 % of the GPU activity measured by `nvprof`;
+  the association kernel alone takes 5.72 ms per call
+  (`results/gpu_opt_raw/nvprof_sqrt_prune_r2.log`).
+- `nvprof` counters of the final `associate_kernel`: 99.95 % SM activity,
+  0.51 achieved occupancy, 94.8 % branch efficiency, IPC 0.55 and **19.9 %
+  global-memory load efficiency** (`results/gpu_opt_raw/nvprof_metrics_final.log`).
+
+### Compute or memory bound
+
+Before the optimization, part of the kernel time was arithmetic: every
+candidate evaluated a double-precision `sqrt`, which runs on the 1/32-rate FP64
+units, and removing most of them gave 1.49×. After it, the kernel is limited by
+memory latency. Each thread performs 27 dependent binary searches over the voxel
+list and then reads map points at data-dependent addresses, so neighbouring
+threads rarely read neighbouring addresses: only one in five fetched bytes is
+used, the IPC is low although the SM is always busy, and block size, arithmetic
+changes and fewer searches had no measurable effect. The TSDF integration is
+also dominated by irregular accesses to the OpenVDB sparse tree.
+
+### Communication bottleneck
+
+Registration of the final prototype per scan (from
+`results/gpu_opt_raw/sqrt_prune/full/kiss_profile.csv`, 30.9 ICP iterations
+per scan):
+
+| Part | ms/scan | Share |
+|---|---:|---:|
+| GPU computation (association + normal equations, host waits) | 133.8 | 77.5 % |
+| CPU work of KISS-ICP (downsample, voxelize, map update) | 19.0 | 11.0 % |
+| Map and source preparation and upload | 9.3 | 5.4 % |
+| Control: kernel launches, transform sync, 6×6 solve | 8.7 | 5.0 % |
+| Other | 2.0 | 1.1 % |
+| **Register** | **172.8** | **100 %** |
+
+- CPU and GPU share the same 2 GB LPDDR4 (25.6 GB/s); the transfer is a
+  `cudaMemcpy` inside that DRAM, not a PCIe link. Data per scan: map up to
+  3.3 MB and 31 KB of source points uploaded once; 2.4 KB of partial sums
+  returned per iteration.
+- `nvprof` measures only 0.52 ms of real copies per scan (0.31 % of the GPU
+  activity). The rest of the 9.3 ms is flattening and sorting the hash map on
+  the host.
+- In sequential mode the latency is not hidden: the host blocks while the
+  kernel runs. The task pipeline hides it by overlapping the registration of one
+  scan with the integration of the previous one (table above).
+
+### Why no TSDF offload and no FPGA stage
+
+With the registration accelerated, the TSDF integration is the largest stage
+(about 51 % of the sequential scan) and the bound of the pipeline. It was not
+moved to the GPU or to an FPGA because it cannot be ported without changing the
+result (see [Why the TSDF integration is not offloaded](#why-the-tsdf-integration-is-not-offloaded)):
+any GPU or FPGA version is a new algorithm and data structure, would break the
+exact-equivalence check used for every result here, and would need a
+quality-based validation instead. Moving the registration to an FPGA would
+require double precision (FP32 already changed the mesh), keep the map in
+external DDR because it does not fit on chip, and add a link between boards,
+for a stage the GPU already handles. Such a link was not built; it would carry
+the aligned cloud, 0.66 MB per scan in `float`.
+
+### Possible directions
+
+- A GPU-friendly map lookup (hashed or dense voxel grid, points sorted by
+  voxel) to raise the 19.9 % load efficiency, and zero-copy buffers, since CPU
+  and GPU share DRAM.
+- A GPU or FPGA TSDF in the style of nvblox or DB-TSDF, validated with accuracy
+  and completeness against the ground-truth reconstruction.
+- Power and energy per scan, which were not measured.
+
+### Reproduce the pipeline comparison
+
+```bash
+# GPU, sequential and pipelined, alternating (repeat for a second run)
+for mode in off full; do
+  KISS_USE_GPU=1 KISS_GPU_LOOP=1 KISS_PROFILE_OUT=gpu_${mode}.csv \
+  nice -n 19 ./build/recon --scans data/ncd_sample/scans --icp-voxel 1.0 \
+    --pipeline $mode --out gpu_${mode}.ply --timing-csv gpu_${mode}_timings.csv
+done
+# CPU only: the same commands without KISS_USE_GPU and KISS_GPU_LOOP
+md5sum *.ply   # every mesh must be 1ebf710cb8e25d2ae86fc91531352bda
+```
+
+Throughput is the `Ciclo de scans` line of each run's output. Raw results:
+`results/jetson-gpu-pipeline/` and `results/jetson-cpu-pipeline/`.
 
 ## Usage of AI
 
