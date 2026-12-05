@@ -1072,7 +1072,7 @@ AI tools are used as support to understand concepts, generate ideas, and improve
 
 The shared conversation links are attached as evidence.
 
-Gerson: https://claude.ai/share/be045057-e15d-462e-9e98-40855a3e21fa
+Gerson: https://claude.ai/share/09267f5c-c3d9-4bcd-8fd8-bf36aa900a28 (same chat as accelerator I and II)
 
 Nicole: https://chatgpt.com/share/6ab9b72b-0e5c-83e8-983b-1d71080f1d52
 
